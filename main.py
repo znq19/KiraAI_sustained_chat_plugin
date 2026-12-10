@@ -3698,8 +3698,23 @@ class DebouncePlugin(BasePlugin):
         hints = ["/".join(tool_names) + " 的 ID 须逐字复制完整值，不得删前缀或猜测。"]
         for p in req.system_prompt:
             if getattr(p, "name", "") == "chat_env" and not getattr(p, "_media_access_hint_added", False):
-                p.content = (p.content or "") + "\n" + "\n".join(hints)
-                p.render_template = False
+                # ⚠ 必须**先渲染再追加**：chat_env 是 render_template=True 的 Jinja 模板。
+                # 直接拼字符串后置 render_template=False，等于跳过渲染就扁平化 ——
+                # 3.x 下模型会原样收到「- 当前平台：{{ chat_env['platform'] }}」这类源码，
+                # 真实会话信息（平台/适配器/会话标题/描述）全部丢失。
+                # 2.x 的 Prompt 没有这个开关（始终 str.format），不受影响。
+                try:
+                    rendered = (
+                        p.to_string() if getattr(p, "render_template", False) else (p.content or "")
+                    )
+                    _end = getattr(p, "end", "\n") or ""
+                    if _end and rendered.endswith(_end):
+                        rendered = rendered[:-len(_end)]
+                    p.content = rendered + "\n" + "\n".join(hints)
+                    p.render_template = False
+                except Exception:
+                    # 渲染失败：保留模板形态，交给框架按原逻辑渲染/报错，不擅自扁平化
+                    p.content = (p.content or "") + "\n" + "\n".join(hints)
                 try:
                     p._media_access_hint_added = True
                 except Exception:

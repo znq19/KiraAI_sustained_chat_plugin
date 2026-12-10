@@ -1,4 +1,4 @@
-# KiraAI_sustained_chat_plugin/可持续聊天 v2.8.7
+# KiraAI_sustained_chat_plugin/可持续聊天 v2.8.8
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_sustained_chat_plugin)
 
@@ -378,6 +378,15 @@ croniter>=1.3.0
 
 <details>
 <summary>更新日志</summary>
+
+### v2.8.8
+
+- **修复：媒体工具开启时 chat_env 被提前扁平化，模型收到未渲染的 Jinja 模板**（历史遗留，自媒体提示注入起就存在）。
+  - 现象：`filter_access_tools` 往 `name="chat_env"` 的 Prompt 追加 `read_media`/`read_forward` 提示后直接把 `render_template=False`，跳过了渲染。3.x 下模型实际收到「- 当前平台：{{ chat_env['platform'] }}」这类模板源码，当前平台 / 适配器 / 会话标题 / 会话描述全部丢失；`read_forward` 默认开启，因此**默认配置即命中**。2.x 的 Prompt 无此开关（始终 `str.format`），不受影响。
+  - 修法：**先渲染再追加**（`p.to_string()` → 剥掉 `end` → 追加提示 → 置 `render_template=False`）；渲染失败时保留模板形态交给框架按原逻辑处理，不擅自扁平化。与群聊提示词的既有修法同构。
+  - 影响面：只改提示文本内容（恢复真实会话信息），不动消息顺序 / 落库 / 工具 schema / 通知注入位置。
+  - 回归：新增 `tests/test_chat_env_render_contract.py`（7 项：基线渲染、钩子链后无 `{{` 残留、真实平台 / 会话标题、提示不重复、群规共存），2.29.6 / 3.4.2 均通过。
+- 版本 2.8.7 → 2.8.8
 
 ### v2.8.7
 
