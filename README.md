@@ -1,4 +1,4 @@
-# KiraAI_sustained_chat_plugin/可持续聊天 v2.8.6
+# KiraAI_sustained_chat_plugin/可持续聊天 v2.8.7
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_sustained_chat_plugin)
 
@@ -378,6 +378,14 @@ croniter>=1.3.0
 
 <details>
 <summary>更新日志</summary>
+
+### v2.8.7
+
+- **通知注入改道**：合并通知（poke/at/keyword/reply/额外信号/休眠唤醒）不再拼进 `chat_env` 的 Jinja 模板源码，改为 `req.user_prompt.insert(0, Prompt(..., name="enhance_notice", render_template=False, persist=False))`，随最新用户消息送达；落点＝`<system_reminder>` 之后、用户正文之前。
+- **为什么**：① `chat_env` 是 `render_template=True`，拼字符串等于把通知当模板源码——3.x 的 StrictUndefined 下，通知里出现 `{{ }}`/`{%`/`{#` 会直接抛错让整次请求失败（实测复现；2.x 用 str.format + try/except，只会去转义不会崩）；② `dynamic_prompt_position=system` 时改 `chat_env` 就是改系统提示词，改到哪断到哪；③ 不再依赖第三方插件对 `chat_env` 的处理顺序（例如媒体提示是否已把它扁平化）。
+- **不变**：通知文案、触发阈值、合并与短窗口 `publish_notice` 兜底、`persist=False` 不落库，全部保持原样；实测 10 个核心（2.29.6 / 2.34.8 / 3.0.0 / 3.0.1 / 3.1.2 / 3.2.0 / 3.3.0 / 3.4.0 / 3.4.1 / 3.4.2）装配后 system 提示词逐字节不变。
+- **新增**：`tests/test_notice_injection_contract.py`（10 项契约断言：Prompt 签名、通知进入最后一条 user 消息、system 不变、不落库、含 `{{ }}` 不抛错），无核心路径时自动 SKIP；宿主新增 `@on.llm_request(priority=-90)` 低位复核，防 KSM/CC 重建 `user_prompt` 后通知丢失。
+- 版本 2.8.6 → 2.8.7
 
 ### v2.8.6
 
