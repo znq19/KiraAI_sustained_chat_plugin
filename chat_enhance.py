@@ -1239,6 +1239,59 @@ class ChatEnhanceEngine:
 
     # ---- LLM 请求（宿主 on_llm_request 调用）：注入合并通知 ----
 
+    NOTICE_PROMPT_NAME = "enhance_notice"
+
+    def _inject_notice(self, req, text: str) -> bool:
+        """把合并通知作为**纯文本、不落库**的 Prompt 放进**最新用户消息**。
+
+        为什么不再改写 system_prompt 的 chat_env：
+          1. chat_env 是 render_template=True 的 Jinja 模板。直接 `p.content += text`
+             等于把通知当模板源码渲染；通知里一旦出现 `{{ }}` / `{%` / `{#`（引用内容、
+             第三方注入、未来本地化文案），3.x 的 StrictUndefined 会抛错，**整次请求失败**
+             （2.x 用 str.format + try/except，只会有静默改字/吞字，不会崩）。
+          2. 用户把 dynamic_prompt_position 设成 system 时，改 chat_env 就是改
+             **系统提示词**——请求最前面的前缀，改动点之后（含全部历史）本轮都不再命中；
+             放进 user_prompt 后，任何配置下 system prompt 都逐字不变。
+          3. 语义上通知是「本轮新发生的事」，跟着最新用户消息走最自然。
+
+        persist=False 与旧行为一致（框架重定位 chat_env 时同样置 persist=False）：
+        通知只属于本次请求，不写进会话历史。
+        位置：插到 user_prompt 最前 —— 框架随后会把 `<system_reminder>` 动态块插到
+        更前面，最终顺序是「<system_reminder>…</system_reminder> → 通知 → 用户消息」，
+        与旧的「提醒块里的 chat_env 通知 → 用户消息」保持同一阅读顺序。
+        """
+        try:
+            prompts = getattr(req, "user_prompt", None)
+            if prompts is None:
+                return False
+            if _Prompt is not None:
+                prompt = _Prompt(
+                    text,
+                    name=self.NOTICE_PROMPT_NAME,
+                    source="system",
+                    render_template=False,
+                    persist=False,
+                )
+            else:
+                # 框架模块不可用（纯桩测试环境）：给等价鸭子对象
+                prompt = type("_NP", (), {
+                    "name": self.NOTICE_PROMPT_NAME,
+                    "source": "system",
+                    "content": text,
+                    "persist": False,
+                    "render_template": False,
+                    "to_string": lambda s: (s.content or "") + "\n",
+                })()
+            prompts.insert(0, prompt)
+            # 低位复核标记：第三方插件可能在更低优先级重建 user_prompt（见 ensure_notice）
+            try:
+                setattr(req, "_enhance_notice_text", text)
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
     def on_llm_request(self, event, req) -> None:
         sid = getattr(event, "sid", None) or getattr(getattr(event, "session", None), "sid", None)
         if sid is None:
@@ -1248,28 +1301,32 @@ class ChatEnhanceEngine:
         if not items:
             return
         text = "\n".join(items)
-        # 注入到 system prompt 的 chat_env 段（先注入，失败则把通知放回队列）
+        if self._inject_notice(req, text):
+            return
+        # 注入失败：通知放回队列，等待下次请求或短窗口兜底
+        logger.warning("[Enhance] 通知注入最新用户消息失败，放回队列")
+        for item in items:
+            self.merger.queue(sid, item)
+
+    def ensure_notice(self, req) -> None:
+        """低位复核（宿主在低于第三方重建者的优先级调用，幂等）。
+
+        KSM 会话合并(-50) / CC 上下文压缩(-51) 等插件会在更低的优先级重建
+        `req.messages` / `req.user_prompt`；重建会把本轮刚插进去的通知一起抹掉。
+        这里按 on_llm_request 时记录的内容补一次，避免「有通知但模型没看到」。
+        没有通知的请求 `_enhance_notice_text` 为空 → 直接返回，零成本。
+        """
+        text = getattr(req, "_enhance_notice_text", None)
+        if not text:
+            return
         try:
-            for p in getattr(req, "system_prompt", []) or []:
-                if getattr(p, "name", "") == "chat_env":
-                    p.content = (p.content or "") + "\n" + text
+            for p in getattr(req, "user_prompt", []) or []:
+                if getattr(p, "content", None) == text:
                     return
-            # 无 chat_env 段时追加一个框架 Prompt 实例（框架序列化按 isinstance(p, Prompt) 过滤，
-            # 裸对象/裸 dict 会被静默丢弃——见 core/provider/llm_model.py）
-            if _Prompt is not None:
-                req.system_prompt.append(
-                    _Prompt(text, name="chat_env", source="system", render_template=False)
-                )
-            else:
-                # 框架模块不可用（测试环境）：尽力追加，失败放回队列
-                req.system_prompt.append(
-                    type("_SP", (), {"name": "chat_env", "content": text})()
-                )
         except Exception:
-            # 注入失败：通知放回队列，等待下次请求或短窗口兜底
-            logger.exception("[Enhance] 通知注入 system prompt 失败，放回队列")
-            for item in items:
-                self.merger.queue(sid, item)
+            return
+        if not self._inject_notice(req, text):
+            logger.warning("[Enhance] 通知复核补注入失败（本轮通知丢失）")
 
     # ---- LLM 响应（宿主 on_llm_response 调用）：存在感记录 + 维持期 ----
 

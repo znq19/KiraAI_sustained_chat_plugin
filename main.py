@@ -3948,6 +3948,12 @@ class DebouncePlugin(BasePlugin):
     async def on_media_rec_llm(self, event: KiraMessageBatchEvent, req: LLMRequest, *_):
         await self.media_recognizer.on_llm_request(event, req)
 
+    # 低位复核：上面那些重建者跑完后，确认本轮合并通知仍在 user_prompt 里
+    # （无通知的请求零成本直接返回）。-90 低于 KSM/CC/-60，保证最后执行。
+    @on.llm_request(priority=-90)
+    async def ensure_enhance_notice(self, event: KiraMessageBatchEvent, req: LLMRequest, *_):
+        self.enhance.ensure_notice(req)
+
     # ========== 私有辅助 ==========
     # MP3 码率表（kbps）：MPEG1 Layer III / MPEG2&2.5 Layer III
     _MP3_BR_V1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
