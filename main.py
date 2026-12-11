@@ -3704,17 +3704,24 @@ class DebouncePlugin(BasePlugin):
                 # 真实会话信息（平台/适配器/会话标题/描述）全部丢失。
                 # 2.x 的 Prompt 没有这个开关（始终 str.format），不受影响。
                 try:
-                    rendered = (
-                        p.to_string() if getattr(p, "render_template", False) else (p.content or "")
-                    )
-                    _end = getattr(p, "end", "\n") or ""
-                    if _end and rendered.endswith(_end):
-                        rendered = rendered[:-len(_end)]
+                    if getattr(p, "render_template", False):
+                        # 只有真正走过 to_string() 的那一支才会被追加 end，才需要剥掉；
+                        # 2.x 的 Prompt 没有该属性（始终 str.format），必须原样保留，
+                        # 否则会白剥掉模板自身的结尾换行。
+                        rendered = p.to_string()
+                        _end = getattr(p, "end", "\n") or ""
+                        if _end and rendered.endswith(_end):
+                            rendered = rendered[:-len(_end)]
+                    else:
+                        rendered = p.content or ""
                     p.content = rendered + "\n" + "\n".join(hints)
                     p.render_template = False
                 except Exception:
-                    # 渲染失败：保留模板形态，交给框架按原逻辑渲染/报错，不擅自扁平化
+                    # 渲染失败（模板本身有问题，例如缺变量）：退回**旧行为**——按纯文本
+                    # 追加并关闭渲染，本轮照常发出（模型看到模板源码，而不是整轮失败）。
+                    # 修复绝不能让「原本能发消息」变成「请求抛错」。
                     p.content = (p.content or "") + "\n" + "\n".join(hints)
+                    p.render_template = False
                 try:
                     p._media_access_hint_added = True
                 except Exception:

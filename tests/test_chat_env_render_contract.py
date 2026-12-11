@@ -171,6 +171,27 @@ def main():
         check("R4 群规追加且无模板残留",
               "【群规】不要刷屏" in text3 and "{{" not in text3 and "当前平台：`qq`" in text3)
 
+        # R5 模板本身渲染失败（缺变量）时，必须退回旧行为：不抛错、降级发送
+        broken = make_req()
+        for p in broken.system_prompt:
+            if getattr(p, "name", "") == "chat_env":
+                p.content = "ENV {{ missing_var }}"
+        crashed = None
+        try:
+            for h in handlers:
+                try:
+                    await h.exec_handler(ev, broken, types.SimpleNamespace())
+                except Exception:  # noqa: BLE001
+                    pass
+            assemble(broken)
+        except Exception as exc:  # noqa: BLE001
+            crashed = exc
+        check("R5 渲染失败不抛错（保持旧行为降级）", crashed is None,
+              f"{type(crashed).__name__}: {crashed}" if crashed else "")
+        if crashed is None:
+            text5 = "\n".join(str(m.content) for m in broken.messages)
+            check("R5 渲染失败时提示仍在", "逐字复制完整值" in text5)
+
     asyncio.run(run())
     print(f"\nchat_env 渲染契约：{sum(results)}/{len(results)} 通过")
     return 0 if all(results) else 1
