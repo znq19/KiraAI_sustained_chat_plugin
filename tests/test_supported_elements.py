@@ -77,6 +77,13 @@ class SyncCap:
         return meta(["text", "img"])
 
 
+class AsyncCapNoAttr:
+    """外来/自定义能力：没有 _supported_elements，只能靠协程元数据。"""
+
+    async def get_message_metadata(self):
+        return meta(["text", "img", "file"])
+
+
 class Adapter3:
     def __init__(self, cap):
         self._cap = cap
@@ -125,6 +132,14 @@ def main():
         check("E3 异步 helper 正确 await 元数据", got == ["text", "at", "reply", "img"], str(got))
         got2 = asyncio.run(qm.adapter_supported_elements_async(Adapter3(SyncCap())))
         check("E3 异步 helper 兼容同步接口", got2 == ["text", "img"], str(got2))
+
+        # E6：只能靠协程元数据的能力对象 —— 异步版必须真的 await 出来
+        got6 = asyncio.run(qm.adapter_supported_elements_async(Adapter3(AsyncCapNoAttr())))
+        check("E6 无能力声明时异步版 await 元数据", got6 == ["text", "img", "file"], str(got6))
+        sync6, warned6 = no_never_awaited(
+            lambda: qm.adapter_supported_elements(Adapter3(AsyncCapNoAttr()))
+        )
+        check("E6 同步版对该形态不告警、回退空表", not warned6 and sync6 == [], str(sync6))
     else:
         print("  SKIP  E1–E3（当前环境没有 core.adapter.capabilities）")
 

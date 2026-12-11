@@ -97,10 +97,17 @@ def adapter_supported_elements(adapter, fallback=None):
 async def adapter_supported_elements_async(adapter, fallback=None):
     """双世代取适配器支持的元素类型（**异步**上下文用，3.x 正确 await 元数据）。
 
-    优先走 IMCapability.get_message_metadata()（可能是协程，await 之），
-    任何异常/接口缺失都退回同步实现 —— 与旧行为等价，只是不再产生
+    取值顺序与同步版保持一致：先拿「同步就能拿到」的（同步元数据接口 / 能力对象上的
+    `_supported_elements`）；只有两者都缺时才 await 元数据协程 ——
+    这样内置适配器（QQ / Discord / Telegram / WebChat / BiliBili / 微信）走的是
+    纯本地读取，不会因为一次主动/定时任务而多一次异步调度或潜在 I/O。
+    任何异常/接口缺失都退回同步实现，与旧行为等价，只是不再产生
     「coroutine was never awaited」告警。
     """
+    els = _capability_elements(adapter)
+    if els is not None:
+        return els
+
     get_cap = getattr(adapter, "get_capability", None)
     if callable(get_cap):
         try:
