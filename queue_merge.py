@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -43,22 +44,85 @@ def elements_kw(cls, value):
     return {key: value}
 
 
-def adapter_supported_elements(adapter, fallback=None):
-    """双世代取适配器支持的元素类型：3.0 走 IMCapability 元数据；2.x 读 message_types。"""
+def _capability_elements(adapter):
+    """3.x：从 IMCapability 同步读取支持的元素类型；拿不到返回 None。
+
+    ⚠ 绝不调用协程方法：`IMCapability.get_message_metadata()` 在 3.x 全线是
+    `async def`，同步上下文里直接调用会生成一个**永不 await 的协程对象**
+    （RuntimeWarning: coroutine ... was never awaited + 对象泄漏），返回值也拿不到。
+    这里优先读能力对象上的 `_supported_elements`（与元数据同源、构造时即填充），
+    只在它不存在、且 `get_message_metadata` 确实是同步函数时才调用。
+    """
     get_cap = getattr(adapter, "get_capability", None)
-    if callable(get_cap):
+    if not callable(get_cap):
+        return None
+    try:
+        from core.adapter.capabilities import IMCapability
+    except Exception:      # 2.x 无此模块
+        return None
+    try:
+        im = get_cap(IMCapability)
+    except Exception:
+        return None
+    # ① 同步形态的元数据接口：保持旧语义，直接调用
+    get_meta = getattr(im, "get_message_metadata", None)
+    if callable(get_meta) and not inspect.iscoroutinefunction(get_meta):
         try:
-            from core.adapter.capabilities import IMCapability
-            meta = get_cap(IMCapability).get_message_metadata()
-            els = getattr(meta, "supported_elements", None)
+            els = getattr(get_meta(), "supported_elements", None)
             if els is not None:
                 return list(els)
         except Exception:
             pass
+    # ② 3.x 协程形态：绝不调用，改读能力对象上的实时声明（与元数据同源）
+    els = getattr(im, "_supported_elements", None)
+    return list(els) if els is not None else None
+
+
+def adapter_supported_elements(adapter, fallback=None):
+    """双世代取适配器支持的元素类型（**同步**上下文用）。
+
+    3.x 读 IMCapability 的实时声明；2.x 读 message_types。
+    3.x 的元数据接口是协程，本函数不会调用它 —— 需要 await 的场合请用
+    `adapter_supported_elements_async()`。
+    """
+    els = _capability_elements(adapter)
+    if els is not None:
+        return els
     els = getattr(adapter, "message_types", None)
     if els is not None:
         return list(els)
     return list(fallback or [])
+
+
+async def adapter_supported_elements_async(adapter, fallback=None):
+    """双世代取适配器支持的元素类型（**异步**上下文用，3.x 正确 await 元数据）。
+
+    取值顺序与同步版保持一致：先拿「同步就能拿到」的（同步元数据接口 / 能力对象上的
+    `_supported_elements`）；只有两者都缺时才 await 元数据协程 ——
+    这样内置适配器（QQ / Discord / Telegram / WebChat / BiliBili / 微信）走的是
+    纯本地读取，不会因为一次主动/定时任务而多一次异步调度或潜在 I/O。
+    任何异常/接口缺失都退回同步实现，与旧行为等价，只是不再产生
+    「coroutine was never awaited」告警。
+    """
+    els = _capability_elements(adapter)
+    if els is not None:
+        return els
+
+    get_cap = getattr(adapter, "get_capability", None)
+    if callable(get_cap):
+        try:
+            from core.adapter.capabilities import IMCapability
+            get_meta = getattr(get_cap(IMCapability), "get_message_metadata", None)
+            if callable(get_meta):
+                meta = get_meta()
+                if inspect.isawaitable(meta):
+                    meta = await meta
+                els = getattr(meta, "supported_elements", None)
+                if els is not None:
+                    return list(els)
+        except Exception:
+            pass
+    return adapter_supported_elements(adapter, fallback)
 
 from core.plugin import logger
 from core.chat.message_utils import KiraMessageBatchEvent

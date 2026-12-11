@@ -1,4 +1,4 @@
-# KiraAI_sustained_chat_plugin/可持续聊天 v2.8.8
+# KiraAI_sustained_chat_plugin/可持续聊天 v2.8.9
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_sustained_chat_plugin)
 
@@ -378,6 +378,19 @@ croniter>=1.3.0
 
 <details>
 <summary>更新日志</summary>
+
+### v2.8.9
+
+- **修复：3.x 下主动私聊 / 定时任务构造合成事件时，`IMCapability.get_message_metadata()` 被同步调用**
+  - 现象：日志刷 `RuntimeWarning: coroutine 'QQIMCapability.get_message_metadata' was never awaited`（`main.py` 的两处 `KiraMessageEvent(...)` 构造）。
+  - 根因：`queue_merge.adapter_supported_elements()` 写成同步函数，却直接 `get_cap(IMCapability).get_message_metadata()`。3.x 全线该方法是 `async def` ⇒ 拿到的是**协程对象**，既没 await（告警 + 对象泄漏），`getattr(meta, "supported_elements")` 也必然取不到值。
+  - 影响面：框架自带适配器（QQ/…）有 deprecated 的 `adapter.message_types` 兜底，元素列表仍正确，**只是噪音**；但**没有该属性的适配器**（第三方/自定义）会拿到空列表 → 该轮不注册任何标签（`<text>` 等全部失效）→ 模型输出解析为空 → **主动私聊/定时任务这一轮发不出消息**。
+  - 修法：`queue_merge` 拆成两个入口 ——
+    - `adapter_supported_elements()`（同步）：**绝不调用协程方法**；同步形态的元数据接口照旧调用，协程形态改读能力对象上的 `_supported_elements`（与元数据同源、构造时即填充），再退 `message_types`；
+    - `adapter_supported_elements_async()`（新增）：异步上下文正确 `await` 元数据（`inspect.isawaitable` 兼容同步返回）。
+    宿主两处合成事件改用 `await adapter_supported_elements_async(adapter)`。
+  - 回归：新增 `tests/test_supported_elements.py`（9 项：同步路径不出告警、同步/协程两种元数据接口、异步 helper、2.x 形态、fallback），`KIRA_CORE` 指向真实核心时覆盖 E1–E3，否则自动 SKIP；2.29.6 / 3.4.2 均通过。
+- 版本 2.8.8 → 2.8.9
 
 ### v2.8.8
 

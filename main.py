@@ -36,7 +36,10 @@ from core.chat import KiraIMMessage, User, Group, Session, MessageChain
 from core.provider import LLMRequest, LLMResponse
 from core.chat.message_elements import Text, Image, Reply, Sticker, Forward, Record
 from adaptive_merge import AdaptiveMergePolicy
-from queue_merge import BatchMergeScheduler, restore_messages_to_buffer, elements_kw, adapter_supported_elements
+from queue_merge import (
+    BatchMergeScheduler, restore_messages_to_buffer, elements_kw,
+    adapter_supported_elements_async as _supported_elements_async,
+)
 from media_recognize import ParallelMediaRecognizer
 from chat_enhance import ChatEnhanceEngine, _safe_int, _safe_float
 import jev as _jev_mod
@@ -2477,7 +2480,7 @@ class DebouncePlugin(BasePlugin):
 
         event = KiraMessageEvent(
             adapter=adapter.info,
-            **elements_kw(KiraMessageEvent, adapter_supported_elements(adapter)),
+            **elements_kw(KiraMessageEvent, await _supported_elements_async(adapter)),
             message=KiraIMMessage(
                 timestamp=cur_time,
                 sender=user,
@@ -2597,7 +2600,7 @@ class DebouncePlugin(BasePlugin):
 
         event = KiraMessageEvent(
             adapter=adapter.info,
-            **elements_kw(KiraMessageEvent, adapter_supported_elements(adapter)),
+            **elements_kw(KiraMessageEvent, await _supported_elements_async(adapter)),
             message=KiraIMMessage(
                 timestamp=cur_time,
                 sender=user,
