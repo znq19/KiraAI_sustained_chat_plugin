@@ -3698,8 +3698,30 @@ class DebouncePlugin(BasePlugin):
         hints = ["/".join(tool_names) + " 的 ID 须逐字复制完整值，不得删前缀或猜测。"]
         for p in req.system_prompt:
             if getattr(p, "name", "") == "chat_env" and not getattr(p, "_media_access_hint_added", False):
-                p.content = (p.content or "") + "\n" + "\n".join(hints)
-                p.render_template = False
+                # ⚠ 必须**先渲染再追加**：chat_env 是 render_template=True 的 Jinja 模板。
+                # 直接拼字符串后置 render_template=False，等于跳过渲染就扁平化 ——
+                # 3.x 下模型会原样收到「- 当前平台：{{ chat_env['platform'] }}」这类源码，
+                # 真实会话信息（平台/适配器/会话标题/描述）全部丢失。
+                # 2.x 的 Prompt 没有这个开关（始终 str.format），不受影响。
+                try:
+                    if getattr(p, "render_template", False):
+                        # 只有真正走过 to_string() 的那一支才会被追加 end，才需要剥掉；
+                        # 2.x 的 Prompt 没有该属性（始终 str.format），必须原样保留，
+                        # 否则会白剥掉模板自身的结尾换行。
+                        rendered = p.to_string()
+                        _end = getattr(p, "end", "\n") or ""
+                        if _end and rendered.endswith(_end):
+                            rendered = rendered[:-len(_end)]
+                    else:
+                        rendered = p.content or ""
+                    p.content = rendered + "\n" + "\n".join(hints)
+                    p.render_template = False
+                except Exception:
+                    # 渲染失败（模板本身有问题，例如缺变量）：退回**旧行为**——按纯文本
+                    # 追加并关闭渲染，本轮照常发出（模型看到模板源码，而不是整轮失败）。
+                    # 修复绝不能让「原本能发消息」变成「请求抛错」。
+                    p.content = (p.content or "") + "\n" + "\n".join(hints)
+                    p.render_template = False
                 try:
                     p._media_access_hint_added = True
                 except Exception:
