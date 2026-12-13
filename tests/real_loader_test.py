@@ -140,10 +140,19 @@ def build_ctx(gen, PluginContext):
         elif name == "adapter_mgr":
             kwargs[name] = types.SimpleNamespace(get_adapter=lambda name: None)
         elif name == "tool_mgr":
+            # 3.5.0 的组件发布会在 register_tool 之后回读 tool_mgr.tool_set
+            # （core/plugin/component_bindings.py），旧桩缺这一个属性会
+            # AttributeError ⇒ 真实加载器误报"套件异常"（假红）。
+            _tool_set: dict = {}
+            def _register_tool(*a, **k):
+                _name = k.get("name") or (a[0] if a else None)
+                if _name:
+                    _tool_set[_name] = k.get("func")
             kwargs[name] = types.SimpleNamespace(
-                register_tool=lambda *a, **k: None,
+                register_tool=_register_tool,
                 unregister_tool=lambda *a, **k: None,
-                get_tool=lambda *a, **k: None,
+                get_tool=lambda name, *a, **k: _tool_set.get(name),
+                tool_set=_tool_set,
             )
         elif name == "sticker_manager":
             kwargs[name] = types.SimpleNamespace(sticker_dict={}, sticker_folder="/tmp")
