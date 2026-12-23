@@ -3882,6 +3882,14 @@ class DebouncePlugin(BasePlugin):
         # tag 处理器用 contextvar 里「当前响应的 sid」精确取消费 + 60s 过期清理，
         # 消灭多会话并发回复时 <ignore> 错作用到其它会话的竞态（跨会话错拉黑）。
         try:
+            if len(self._ignore_ctx) > 512:
+                _now_ts = time.time()
+                for _k, _v in list(self._ignore_ctx.items()):
+                    try:
+                        if _now_ts - _v[1] > 60:
+                            self._ignore_ctx.pop(_k, None)
+                    except Exception:
+                        self._ignore_ctx.pop(_k, None)
             self._ignore_ctx[sid] = (getattr(event, "event_id", None), time.time())
         except Exception:
             pass

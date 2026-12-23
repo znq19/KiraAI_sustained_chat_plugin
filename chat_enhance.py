@@ -603,6 +603,10 @@ class HarassDetector:
                 kind_inline = p.split(":", 1)[1].strip() or kind
             elif p.startswith(("user_id:", "uid:")):
                 uid_inline = p.split(":", 1)[1].strip() or None
+        if kind_inline != "all" and kind_inline not in (
+            "poke", "at", "keyword", "reply", "user_msgs", "bot_speech", "session_msgs"
+        ):
+            return f"（未知屏蔽类型 {kind_inline}，未屏蔽）"
         if uid_inline is not None:
             return self.apply_ignore(sid, uid_inline, kind_inline, duration)
         if target == "user":
