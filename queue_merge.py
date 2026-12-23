@@ -250,13 +250,18 @@ class TurnGate:
     # 未配置 stall 超时时的保底（秒）
     DEFAULT_STALL = 180.0
 
-    def __init__(self, stall_timeout: float = 0.0, enabled: Optional[bool] = None):
+    def __init__(self, stall_timeout: Optional[float] = None,
+                 enabled: Optional[bool] = None):
         self.enabled = framework_serializes_turns() if enabled is None else bool(enabled)
+        if stall_timeout is None:
+            self.stall_timeout = self.DEFAULT_STALL
+            return
         try:
-            st = float(stall_timeout or 0.0)
+            st = float(stall_timeout)
         except (TypeError, ValueError):
             st = 0.0
-        self.stall_timeout = st if st > 0 else self.DEFAULT_STALL
+        # 0 显式表示「关闭兜底」（与 inflight_stall_timeout=0 语义一致）
+        self.stall_timeout = max(0.0, st)
         # sid -> {"event_id": str|None, "since": monotonic}
         self._active: dict[str, dict] = {}
         self._force: set[str] = set()
@@ -622,22 +627,35 @@ class BatchMergeScheduler:
         结束后的闸门 flush 继续发送（等价旧 pending 拆批后留待下轮）。
         """
         max_msgs = self._max_merge_messages_allowed()
+        if self.max_merge_batches_limit > 0:
+            # 3.5.1+ 闸门模式下“批次”已被缓冲合并成一批；把批次数上限折算为
+            # 消息数上限（每批约 max_buffer_messages 条），避免该配置静默失效。
+            try:
+                _batch_msgs = self.max_merge_batches_limit * max(1, self._buffer_cap())
+                max_msgs = min(max_msgs, _batch_msgs) if max_msgs else _batch_msgs
+            except Exception:
+                pass
         max_tokens = self.max_merge_est_tokens
         media_limit = self.media_preprocess_max_batches if self.media_preprocess_enabled else 0
         if not max_msgs and not max_tokens and not media_limit:
             return None
         ratio = max(1.0, float(self.token_est_ratio or 2.0))
-        state = {"count": 0, "tokens": 0, "media": 0}
+        state = {"count": 0, "tokens": 0, "media": 0, "closed": False}
 
         def _pred(event) -> bool:
             try:
+                if state["closed"]:
+                    return False
                 if max_msgs and state["count"] >= max_msgs:
+                    state["closed"] = True
                     return False
                 has_media = self._event_has_media(event)
                 if media_limit and has_media and state["media"] >= media_limit:
+                    state["closed"] = True
                     return False
                 toks = self._estimate_event_tokens(event, ratio) if max_tokens else 0
                 if max_tokens and state["count"] > 0 and state["tokens"] + toks > max_tokens:
+                    state["closed"] = True
                     return False
                 state["count"] += 1
                 state["tokens"] += toks

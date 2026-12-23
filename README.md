@@ -388,12 +388,12 @@ croniter>=1.3.0
 - **媒体 3.5.2 兼容与健壮性**
   - 3.5.2 的 Sticker 渲染已带 `, file_path:`，修复表情包空占位锚点不匹配（此前 VLM 付费识别但描述永远进不了 prompt）；Image 多图回填不再串图；同消息「图 + 语音」不再因 Image 回填短路漏掉语音；stage3 锚点同步支持 Sticker 路径。
   - 媒体识别阶段等待预取任务加超时上限并在超限时取消由 stage2 接力（避免最坏阻塞数分钟）；预取信号量获取限时 + 下载独立并发上限；`_native_mode()` 传入会话 sid，消除会话级 capability 覆盖分叉；`_record_md5`/`_persist_media` path 型读盘移出事件循环；媒体能力缓存预热 + 缓存命中刷新 count/last_seen；媒体缓存清理覆盖识别器侧索引。
-  - 修复 `media_timeout=0` 无下限、`_round_media`/会话删除清理等边界。
+  - 修复 `media_timeout=0` 无下限、`_round_media` 按本批精确清理（不误抹并发新消息）、`_stage1_pending` 不再 256 静默漏登记、`_media_path` 下载限时；**file_path 读取安全**：空占位按路径兜底只允许 data 目录内、常规文件、<=16MB（防任意本地文件读取/特殊设备 DoS）；会话删除清理识别器侧索引。
 - **其它修复与优化**
   - Z 版补齐 `@on.message_sent`（`detect_bot_speech` 系列配置此前是死配置）；失败发送不再计入 bot_speech（两版）。
-  - S 版私聊主动/定时任务改用 `Session(peer_id=...)`，消除 3.5.2 弃用别名告警；ON_LOADED 互斥复查（default-chat / Z / anti-harass / NoriEngine Chat / 多样决策自动停用，加载顺序无关）。
+  - S 版私聊主动/定时任务改用跨代 Session 构造（3.5.2 `peer_id` / 旧版 `session_id`），消除弃用告警并兼容旧框架；ON_LOADED 互斥复查（default-chat / Z / anti-harass / NoriEngine Chat / 多样决策自动停用，加载顺序无关）。
   - 自适应合并窗口：剪枝节流 + LRU 淘汰（避免满 2048 后每条消息 O(n log n) 排序）；骚扰屏蔽查询 O(1)；通知合并关闭改为异步等待；`forward_raw` 内联 JSON 大小上限；`max_tool_loop` 动态读取。
-- 回归：新增 `tests/test_core_352_compat.py`（Shim/闸门/媒体锚点/缓存，23 项）与 `tests/test_turn_gate.py`（缓冲层合并/拆批/旧行为，3 项）；真实 KiraAI 3.5.2 验证：消息爆发合并 1 次 LLM、慢 LLM 积压 3 条合并为 1 次第二批（共 2 次）、Midflight 工具边界注入零额外请求、S/Z + 63 个市场插件功能矩阵 63/63 通过。
+- 回归：新增 `tests/test_core_352_compat.py`（Shim/闸门/媒体锚点/缓存/路径安全，26 项）与 `tests/test_turn_gate.py`（缓冲层合并/拆批/旧行为/外部 stop，4 项）；真实 KiraAI 3.5.2 验证：消息爆发合并 1 次 LLM、慢 LLM 积压 3 条合并为 1 次第二批（共 2 次）、Midflight 工具边界注入零额外请求、S/Z + 63 个市场插件功能矩阵 62/63 完整退出，kira_daily_report 场景本身 LLM=1（沙箱缺 Playwright Node 仅停止阶段超时）。
 - 版本 2.8.9 → 2.9.0
 
 ### v2.8.9

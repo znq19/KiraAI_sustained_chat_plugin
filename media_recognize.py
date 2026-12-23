@@ -40,6 +40,7 @@ import hashlib
 import inspect
 import os
 import re
+import stat
 import sys
 import time
 from io import BytesIO
@@ -641,10 +642,15 @@ class ParallelMediaRecognizer:
                 self._stage1_register(sid, message, targets, bucket, msg_id, adapter_name))
             self._bg_tasks.add(task)
             task.add_done_callback(self._bg_tasks.discard)
-            if len(self._stage1_pending) < 256:
-                key = id(message)
-                self._stage1_pending[key] = task
-                task.add_done_callback(lambda _t, k=key: self._stage1_pending.pop(k, None))
+            # 先清已完成的登记项；不再用 256 上限静默丢登记（否则 stage2/预取会漏等，
+            # 极端媒体风暴下读到空媒体表）
+            if len(self._stage1_pending) >= 256:
+                for _k, _t in list(self._stage1_pending.items()):
+                    if _t.done():
+                        self._stage1_pending.pop(_k, None)
+            key = id(message)
+            self._stage1_pending[key] = task
+            task.add_done_callback(lambda _t, k=key: self._stage1_pending.pop(k, None))
         except Exception as e:
             logger.debug(f"stage1 register schedule failed: {type(e).__name__}: {e}")
 
@@ -876,7 +882,14 @@ class ParallelMediaRecognizer:
         try:
             from pathlib import Path
             from core.utils.path_utils import get_data_path
-            path = Path(await elem.to_path())
+            # to_path() 对未落盘的 URL 可能走 60s 框架下载；给插件自己的下载超时上限，
+            # 避免单张图把 stage2/stage3 拖到一分钟（预取已落盘时这里毫秒级返回）。
+            _to = max(1.0, float(getattr(self, "download_timeout", 15.0) or 15.0))
+            try:
+                _p = await asyncio.wait_for(elem.to_path(), timeout=_to)
+            except asyncio.TimeoutError:
+                return None
+            path = Path(_p)
             data_dir = get_data_path()
             try:
                 rel = path.relative_to(data_dir)
@@ -1899,9 +1912,20 @@ class ParallelMediaRecognizer:
         except Exception:
             logger.exception("stage3 error")
         finally:
-            # 无论正常/异常/提前 return 都清理本会话暂存媒体索引，防单 sid 无限累积（内存泄漏）。
-            # stage2 的 setdefault+update 是同步原子块，pop 后新批次会重建，无并发风险
-            self._round_media.pop(event.sid, None)
+            # 只清理本批次自己的媒体索引：ON_IM_MESSAGE 不受 per-session 锁保护，
+            # 可能在 stage3 执行期间把新消息的媒体写进同一 sid 桶；整桶 pop 会误抹。
+            try:
+                bucket = self._round_media.get(event.sid)
+                if bucket:
+                    owned = self._batch_media_ids(event)
+                    for _m in (getattr(event, "messages", None) or []):
+                        owned.update((getattr(_m, "_pir_media", None) or {}).keys())
+                    for _k in owned:
+                        bucket.pop(_k, None)
+                    if not bucket:
+                        self._round_media.pop(event.sid, None)
+            except Exception:
+                pass
 
     # ================= 填充 =================
 
@@ -2018,18 +2042,59 @@ class ParallelMediaRecognizer:
 
     # ================= 空占位「按文件内容」兜底 =================
 
-    @staticmethod
-    async def _read_media_bytes(path) -> Optional[bytes]:
-        """读媒体文件字节（兼容 Windows/Linux 两种分隔符写法）。"""
+    MAX_SAFE_MEDIA_BYTES = 16 * 1024 * 1024
+
+    @classmethod
+    def _safe_official_media_path(cls, path) -> Optional[Path]:
+        """校验请求文本里的 file_path：必须在 data 目录内、常规文件、非空且 <=16MB。
+
+        防「用户发一条含 [Image , file_path: /dev/zero] 的文本消息 → stage3 读任意
+        本地文件 / 占满线程池」的路径穿越 + DoS；框架/插件的媒体落盘目录都在 data 下。
+        """
+        raw = str(path or "").strip().replace("\\", "/")
+        if not raw:
+            return None
+        try:
+            from core.utils.path_utils import get_data_path
+            root = get_data_path().resolve()
+            if raw.startswith("./data/"):
+                raw = raw[2:]
+            if raw.startswith("data/"):
+                p = (root / raw[5:]).resolve()
+            else:
+                p = Path(raw).resolve()
+            if p != root and root not in p.parents:
+                return None
+            st = p.stat()
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            if st.st_size <= 0 or st.st_size > cls.MAX_SAFE_MEDIA_BYTES:
+                return None
+            return p
+        except Exception:
+            return None
+
+    @classmethod
+    async def _read_media_bytes(cls, path) -> Optional[bytes]:
+        """读媒体文件字节（兼容 Windows/Linux 两种分隔符写法；仅常规文件 + 大小上限）。"""
         if not path:
             return None
         raw = str(path).strip()
+        limit = cls.MAX_SAFE_MEDIA_BYTES
 
         def _read():
             for cand in (raw, raw.replace("\\", "/"), raw.replace("/", "\\")):
                 try:
+                    st = os.stat(cand)
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    if st.st_size <= 0 or st.st_size > limit:
+                        continue
                     with open(cand, "rb") as f:
-                        return f.read()
+                        data = f.read(limit + 1)
+                    if len(data) > limit:
+                        continue
+                    return data
                 except Exception:
                     continue
             return None
@@ -2124,7 +2189,10 @@ class ParallelMediaRecognizer:
                 kind, path = m.group(1), (m.group(2) or "").strip()
                 if not path:
                     continue                      # 无路径无从查证（官方 Sticker 占位无路径）
-                data = await self._read_media_bytes(path)
+                safe_path = self._safe_official_media_path(path)
+                if safe_path is None:
+                    continue
+                data = await self._read_media_bytes(str(safe_path))
                 if not data:
                     continue
                 md5 = hashlib.md5(data).hexdigest()

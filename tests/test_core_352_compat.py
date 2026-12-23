@@ -197,6 +197,11 @@ def test_media_fill_and_cache(plugin_dir):
     check("图+语音同消息两者都回填",
           "[Image 猫, file_path: p1]" in filled and "[Record #noid_x: 语音转写]" in filled, filled)
 
+    # file_path 安全白名单（路径穿越 / 特殊设备）
+    check("file_path 拒绝 /dev/zero", mr.ParallelMediaRecognizer._safe_official_media_path("/dev/zero") is None)
+    check("file_path 拒绝 ../ 穿越", mr.ParallelMediaRecognizer._safe_official_media_path("../../../../etc/passwd") is None)
+    check("file_path 拒绝目录外绝对路径", mr.ParallelMediaRecognizer._safe_official_media_path("/etc/passwd") is None)
+
     # 缓存命中刷新 count/last_seen（3.5.2 清理规则依赖）
     calls = []
     class DB:
