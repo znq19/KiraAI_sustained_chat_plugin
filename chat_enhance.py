@@ -644,14 +644,19 @@ class HarassDetector:
                 return u
         return None
 
-    def unblock(self, sid: str, user_id: str, kind: str) -> str:
-        kinds = self.KINDS if kind == "all" else (kind,)
+    def unblock_count(self, sid: str, user_id: str, kinds) -> int:
+        """逐类解除屏蔽，返回实际移除条数（会话级用 user_id="*"）。"""
         removed = 0
         for k in kinds:
             key = (sid, user_id, k)
             if key in self._ignored:
                 self._ignored.pop(key, None)
                 removed += 1
+        return removed
+
+    def unblock(self, sid: str, user_id: str, kind: str) -> str:
+        kinds = self.KINDS if kind == "all" else (kind,)
+        removed = self.unblock_count(sid, user_id, kinds)
         if removed:
             return f"已解除 {user_id} 的 {kind} 屏蔽"
         return f"未找到 {user_id} 的 {kind} 屏蔽"
