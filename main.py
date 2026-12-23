@@ -1032,7 +1032,7 @@ class DebouncePlugin(BasePlugin):
         ctx_map.pop(sid, None)
         return sid
 
-    @register.tag(name="wake_extend", description="休眠唤醒后主动续窗。输出 <wake_extend>yes</wake_extend> 延长维持期（受 wake_max_extensions 限制）。")
+    @register.tag(name="wake_extend", description="休眠唤醒后主动续窗。输出 <wake_extend>yes</wake_extend> 延长维持期（受 wake_max_extensions 限制）。", parent=None)
     async def handle_wake_extend(self, value: str, **kwargs) -> list:
         sid = self._consume_ignore_sid()
         if sid is None:
@@ -1043,11 +1043,11 @@ class DebouncePlugin(BasePlugin):
                 logger.info(f"[Enhance] 主动续窗: {result}")
         return []
 
-    @register.tag(name="poke_ignore", description="屏蔽戳一戳骚扰。输出 <poke_ignore>user|duration:N</poke_ignore> 屏蔽目标用户，<poke_ignore>all|duration:N</poke_ignore> 屏蔽所有用户，<poke_ignore>none</poke_ignore> 不屏蔽。duration 为秒，留空用默认值，-1 表示永久（未设最大时长限制时；有上限则按最大允许值）。")
+    @register.tag(name="poke_ignore", description="屏蔽戳一戳骚扰。输出 <poke_ignore>user|duration:N</poke_ignore> 屏蔽目标用户，<poke_ignore>all|duration:N</poke_ignore> 屏蔽所有用户，<poke_ignore>none</poke_ignore> 不屏蔽。duration 为秒，留空用默认值，-1 表示永久（未设最大时长限制时；有上限则按最大允许值）。", parent=None)
     async def handle_poke_ignore(self, value: str, **kwargs) -> list:
         return self._apply_ignore_tag("poke", value)
 
-    @register.tag(name="ignore", description="拉黑用户：屏蔽后该用户/会话的所有消息不再进入（含戳一戳/at/关键词/引用/刷屏）。输出 <ignore>user|duration:N</ignore> 拉黑目标用户，<ignore>all|duration:N</ignore> 拉黑所有用户，<ignore>none</ignore> 不屏蔽。duration 为秒，留空用默认值，-1 表示永久（未设最大时长限制时；有上限则按最大允许值）。")
+    @register.tag(name="ignore", description="拉黑用户：屏蔽后该用户/会话的所有消息不再进入（含戳一戳/at/关键词/引用/刷屏）。输出 <ignore>user|duration:N</ignore> 拉黑目标用户，<ignore>all|duration:N</ignore> 拉黑所有用户，<ignore>none</ignore> 不屏蔽。duration 为秒，留空用默认值，-1 表示永久（未设最大时长限制时；有上限则按最大允许值）。", parent=None)
     async def handle_ignore(self, value: str, **kwargs) -> list:
         return self._apply_ignore_tag("all", value)
 
@@ -3754,7 +3754,8 @@ class DebouncePlugin(BasePlugin):
             # 判定异常时按"真实批次"处理（宁可照旧工作，也不要因为守卫把正常功能关掉）
             return True
 
-    @on.llm_response(priority=Priority.HIGH)
+    # 排在 xml_tag_fixer(HIGH) 等输出修复插件之后：stop/空消息判定基于修复后的 XML
+    @on.llm_response(priority=Priority.HIGH - 1)
     async def on_llm_response(self, event: KiraMessageBatchEvent, resp: LLMResponse, *_):
         sid = event.sid
 

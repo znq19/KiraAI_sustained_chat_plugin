@@ -393,6 +393,7 @@ croniter>=1.3.0
   - Z 版补齐 `@on.message_sent`（`detect_bot_speech` 系列配置此前是死配置）；失败发送不再计入 bot_speech（两版）。
   - S 版私聊主动/定时任务改用跨代 Session 构造（3.5.2 `peer_id` / 旧版 `session_id`），消除弃用告警并兼容旧框架；ON_LOADED 互斥复查（default-chat / Z / anti-harass / NoriEngine Chat / 多样决策自动停用，加载顺序无关）。
   - 自适应合并窗口：剪枝节流 + LRU 淘汰（避免满 2048 后每条消息 O(n log n) 排序）；骚扰屏蔽查询 O(1)；通知合并关闭改为异步等待；`forward_raw` 内联 JSON 大小上限；`max_tool_loop` 动态读取。
+- 互操作修正：`ignore` / `wake_extend` / `poke_ignore` 标签改注册为 root（仍兼容 `<msg>` 内使用），模型按 README/提示词输出根级控制标签时也能正常执行；`on_llm_response` 排在 `xml_tag_fixer` 之后，空消息/停止词判定基于修复后的 XML；与 Midflight 1.5.0 的工具边界注入、停止词、幽灵清扫全路径实机联调通过。
 - 回归：新增 `tests/test_core_352_compat.py`（Shim/闸门/媒体锚点/缓存/路径安全，26 项）与 `tests/test_turn_gate.py`（缓冲层合并/拆批/旧行为/外部 stop，4 项）；真实 KiraAI 3.5.2 验证：消息爆发合并 1 次 LLM、慢 LLM 积压 3 条合并为 1 次第二批（共 2 次）、Midflight 工具边界注入零额外请求、S/Z + 63 个市场插件功能矩阵 62/63 完整退出，kira_daily_report 场景本身 LLM=1（沙箱缺 Playwright Node 仅停止阶段超时）。
 - 版本 2.8.9 → 2.9.0
 
