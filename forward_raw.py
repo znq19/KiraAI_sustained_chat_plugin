@@ -54,6 +54,10 @@ def as_list(value) -> list:
     return []
 
 
+# 内联 JSON 上限：协议端异常/恶意报文可能塞入 MB 级 content，在事件循环里同步
+# json.loads 会阻塞整个进程；超过上限按不可解析处理（走轻量兜底）。
+MAX_INLINE_JSON = 256 * 1024
+
 def normalize_content(value) -> list | None:
     """Return an inline node list, accepting list / dict / JSON string forms."""
     if isinstance(value, list):
@@ -61,6 +65,8 @@ def normalize_content(value) -> list | None:
     if isinstance(value, dict):
         return [value]
     if isinstance(value, str):
+        if len(value) > MAX_INLINE_JSON:
+            return None
         text = value.strip()
         if not text or text[0] not in "[{":
             return None

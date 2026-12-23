@@ -488,15 +488,17 @@ class HarassDetector:
         # 白名单豁免（先于屏蔽检查）
         if user_id in self._whitelist_users or sid in self._whitelist_sessions:
             return False
-        for (s, uid, kind), until in self._ignored.items():
-            if until <= now:
-                continue
-            if kind == "poke":
-                # poke 屏蔽只挡戳一戳（通知事件），不拉黑普通消息
-                continue
-            if s == "*" or s == sid:
-                if uid == "*" or uid == user_id:
-                    return True
+        # O(1) 查表：只查 global/session × all/user × 非 poke 类型，避免每条消息
+        # 线性扫描整张 _ignored（活跃群可积累到数百上千条）
+        kinds = (*self.KINDS, "user_msgs", "bot_speech", "session_msgs")
+        for s in ("*", sid):
+            for uid in ("*", user_id):
+                for kind in kinds:
+                    if kind == "poke":
+                        # poke 屏蔽只挡戳一戳（通知事件），不拉黑普通消息
+                        continue
+                    if self._ignored.get((s, uid, kind), 0.0) > now:
+                        return True
         return False
 
     def apply_ignore(self, sid: str, user_id: str, kind: str, duration: int) -> str:
@@ -883,13 +885,35 @@ class NoticeMerger:
         except Exception as e:
             logger.warning(f"[Enhance] 通知合并 publish 异常: {e}")
 
-    def shutdown(self) -> None:
-        for task in self._flush_tasks.values():
+    async def shutdown_async(self) -> None:
+        """异步关闭：取消排队任务并等待在飞 publish 完成（不丢已发出的通知）。"""
+        for task in list(self._flush_tasks.values()):
             if not task.done():
                 task.cancel()
         self._flush_tasks.clear()
-        # 等待正在 publish 的任务完成（避免对已销毁 ctx 调用）
         if self._publish_tasks:
+            try:
+                await asyncio.gather(*self._publish_tasks, return_exceptions=True)
+            except Exception:
+                pass
+        self._publish_tasks.clear()
+        dropped = sum(len(v) for v in self._pending.values())
+        if dropped:
+            logger.debug(f"[Enhance] shutdown 丢弃未注入挂起通知 {dropped} 条")
+        self._pending.clear()
+
+    def shutdown(self) -> None:
+        """同步兜底（非事件循环环境/旧调用方）；运行中事件循环请用 shutdown_async。"""
+        for task in list(self._flush_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._flush_tasks.clear()
+        # 不在已运行的事件循环里调用 run_until_complete（会抛 RuntimeError）
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is None and self._publish_tasks:
             try:
                 asyncio.get_event_loop().run_until_complete(
                     asyncio.gather(*self._publish_tasks, return_exceptions=True)
@@ -1027,7 +1051,7 @@ class ChatEnhanceEngine:
                 await asyncio.wait_for(self._prune_task, timeout=3.0)
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 pass
-        self.merger.shutdown()
+        await self.merger.shutdown_async()
 
     # ---- 消息入口（宿主 handle_msg 调用） ----
 
@@ -1305,8 +1329,7 @@ class ChatEnhanceEngine:
             return
         # 注入失败：通知放回队列，等待下次请求或短窗口兜底
         logger.warning("[Enhance] 通知注入最新用户消息失败，放回队列")
-        for item in items:
-            self.merger.queue(sid, item)
+        self.merger.queue(sid, "\n".join(items))
 
     def ensure_notice(self, req) -> None:
         """低位复核（宿主在低于第三方重建者的优先级调用，幂等）。

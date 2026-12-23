@@ -1,4 +1,4 @@
-# KiraAI_sustained_chat_plugin/可持续聊天 v2.8.9
+# KiraAI_sustained_chat_plugin/可持续聊天 v2.9.0
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_sustained_chat_plugin)
 
@@ -378,6 +378,23 @@ croniter>=1.3.0
 
 <details>
 <summary>更新日志</summary>
+
+### v2.9.0
+
+- **适配 KiraAI v3.5.1+（PR #540 同会话轮次串行）：队列合并改走消息缓冲层轮次闸门**
+  - 背景：3.5.1 起 `DefaultIMWorkflow.handle_batch_event` 用 per-session 锁包住整个批次管线（Prepare→Finalize），后续批次要等上一轮结束才进入 `ON_IM_BATCH_MESSAGE`，旧版“并发批次 stop 进 pending”的队列合并永远不会触发（实测 3 个积压批次从 2 次 LLM 请求退化为 4 次）。
+  - 修法：新增 `TurnGate`（自动探测 3.5.1+ 框架；旧框架保持原 queue_merge 路径不变）。轮次未结束时不再 flush 新批次，消息留在 `SessionBuffer`；轮次结束（`ON_FINAL_RESULT` / stop / stall 兜底）后一次性 flush 合并，支持按 `max_merge_messages` / `max_merge_est_tokens` / `media_preprocess_max_batches` 拆批、余量下一轮续推。与 Midflight 工具边界注入协同：消息留在缓冲，Midflight 可直接 drain，不产生额外 LLM 请求。
+  - 同时修复：`BufferedMsgShim` 缺 `supported_elements` 导致 3.5.2 flush 抛 AttributeError/消息丢失；批次在钩子链后段被别的插件 stop 时闸门自动感知释放，避免 180s 死等；历史队列合并 tick 异常退出/上限读取/extra 覆盖等健壮性问题。
+- **媒体 3.5.2 兼容与健壮性**
+  - 3.5.2 的 Sticker 渲染已带 `, file_path:`，修复表情包空占位锚点不匹配（此前 VLM 付费识别但描述永远进不了 prompt）；Image 多图回填不再串图；同消息「图 + 语音」不再因 Image 回填短路漏掉语音；stage3 锚点同步支持 Sticker 路径。
+  - 媒体识别阶段等待预取任务加超时上限并在超限时取消由 stage2 接力（避免最坏阻塞数分钟）；预取信号量获取限时 + 下载独立并发上限；`_native_mode()` 传入会话 sid，消除会话级 capability 覆盖分叉；`_record_md5`/`_persist_media` path 型读盘移出事件循环；媒体能力缓存预热 + 缓存命中刷新 count/last_seen；媒体缓存清理覆盖识别器侧索引。
+  - 修复 `media_timeout=0` 无下限、`_round_media`/会话删除清理等边界。
+- **其它修复与优化**
+  - Z 版补齐 `@on.message_sent`（`detect_bot_speech` 系列配置此前是死配置）；失败发送不再计入 bot_speech（两版）。
+  - S 版私聊主动/定时任务改用 `Session(peer_id=...)`，消除 3.5.2 弃用别名告警；ON_LOADED 互斥复查（default-chat / Z / anti-harass / NoriEngine Chat / 多样决策自动停用，加载顺序无关）。
+  - 自适应合并窗口：剪枝节流 + LRU 淘汰（避免满 2048 后每条消息 O(n log n) 排序）；骚扰屏蔽查询 O(1)；通知合并关闭改为异步等待；`forward_raw` 内联 JSON 大小上限；`max_tool_loop` 动态读取。
+- 回归：新增 `tests/test_core_352_compat.py`（Shim/闸门/媒体锚点/缓存，23 项）与 `tests/test_turn_gate.py`（缓冲层合并/拆批/旧行为，3 项）；真实 KiraAI 3.5.2 验证：消息爆发合并 1 次 LLM、慢 LLM 积压 3 条合并为 1 次第二批（共 2 次）、Midflight 工具边界注入零额外请求、S/Z + 63 个市场插件功能矩阵 63/63 通过。
+- 版本 2.8.9 → 2.9.0
 
 ### v2.8.9
 

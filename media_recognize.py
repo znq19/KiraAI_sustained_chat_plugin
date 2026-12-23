@@ -123,7 +123,10 @@ class ParallelMediaRecognizer:
         self.vlm_max_parallel_global = int(sec.get("vlm_max_parallel_global", 40))
         self.stt_max_parallel_per_session = int(sec.get("stt_max_parallel_per_session", 15))
         self.stt_max_parallel_global = int(sec.get("stt_max_parallel_global", 40))
-        self.media_timeout = float(sec.get("media_timeout", 60.0))
+        try:
+            self.media_timeout = max(5.0, float(sec.get("media_timeout", 60.0)))
+        except (TypeError, ValueError):
+            self.media_timeout = 60.0
         # URL 下载独立超时（默认 15s，与 VLM 推理预算分离）：媒体字节拉取慢 / URL 失效时
         # 快速失败并归类为 (下载失败)，不再让一次慢下载吃光整个 media_timeout
         # （外层 wait_for(media_timeout) 仍兜底全程，超时归类 (识别超时)）。
@@ -182,6 +185,8 @@ class ParallelMediaRecognizer:
         self._session_aud_sems: dict[str, asyncio.Semaphore] = {}
         # 预取专用信号量（并发隔离，见上）与裸 create_task 强引用集（防 GC 提前回收）
         self._prefetch_sem = asyncio.Semaphore(max(1, self.vlm_prefetch_max_parallel))
+        # 预取下载信号量：限制并发落盘/下载（避免图片风暴时 16 路同时拉取触发 429）
+        self._prefetch_dl_sem = asyncio.Semaphore(max(1, min(4, self.vlm_prefetch_max_parallel)))
         self._bg_tasks: set = set()
         # stage1 后台登记任务表（v2.6.0，Fix 3）：id(message) -> Task。
         # ON_IM_MESSAGE 只做零 I/O 的同步收口（语音占位/挂表），下载/md5/DB/落盘
@@ -384,6 +389,9 @@ class ParallelMediaRecognizer:
                 eff = await eff
                 if isinstance(eff, dict):
                     self._caps_cache[sid] = (eff, time.time())
+                    if len(self._caps_cache) > 1024:
+                        for _old in list(self._caps_cache)[: len(self._caps_cache) - 512]:
+                            self._caps_cache.pop(_old, None)
             else:
                 # 旧世代同步接口：直读通道本来就工作，无需缓存（每次调用微秒级）
                 self._caps_async_api = False
@@ -897,8 +905,16 @@ class ParallelMediaRecognizer:
         return out
 
     async def _record_md5(self, elem) -> Optional[str]:
-        """音频指纹：to_base64 后取 md5（Record 无 hash_image）。"""
+        """音频指纹：to_base64 后取 md5（Record 无 hash_image）。
+
+        path 型必须走 to_thread 读盘（message_elements.to_base64 对 path 是同步 open().read()，
+        大语音文件会阻塞事件循环）。
+        """
         try:
+            ft = getattr(elem, "file_type", "")
+            if ft == "path" and getattr(elem, "file", None):
+                data = await asyncio.to_thread(Path(elem.file).read_bytes)
+                return hashlib.md5(data).hexdigest()
             b64 = await elem.to_base64()
             if b64.startswith("data:"):
                 b64 = b64.split(",", 1)[1]
@@ -971,7 +987,21 @@ class ParallelMediaRecognizer:
                         if mid in self._pf_tasks
                         and not getattr(md[mid].get("elem"), "_media_tool_lazy", False)]
             if _pf_wait:
-                await asyncio.gather(*_pf_wait, return_exceptions=True)
+                # 有界等待：预取是后台优化，不能把整条批次管线拖死（原 gather 无超时，
+                # 16 个预取任务排队在 4 槽信号量上最坏可阻塞数分钟）。
+                _pf_budget = max(5.0, min(self.media_timeout, self.vlm_prefetch_timeout + 5.0))
+                _done_t, _pending_t = await asyncio.wait(_pf_wait, timeout=_pf_budget)
+                if _pending_t:
+                    _pending_ids = [
+                        mid for _, md in tasks for mid in md
+                        if self._pf_tasks.get(mid) in _pending_t
+                    ]
+                    if _pending_ids:
+                        self.cancel_prefetch(_pending_ids)
+                    logger.debug(
+                        f"[MediaRecognize] stage2 等待预取超时（>{_pf_budget:.0f}s），"
+                        f"取消 {len(_pending_ids)} 项由 stage2 接力识别"
+                    )
 
             # 判据 = 结果池里有没有它（不看 _done）：已有描述则跳过（重发同一批不重复 VLM/STT）；
             # 没有描述（含"尝试过但失败/结果被淘汰"）则重新识别 → 保证不会退回空占位
@@ -1046,7 +1076,6 @@ class ParallelMediaRecognizer:
         if chain is not None:
             # 递归遍历 chain 中所有 Image/Sticker（含 Reply.chain / Forward.chains），
             # 按官方空占位顺序逐一回填——嵌套引用/转发里的媒体同样生效
-            replaced = False
             for elem in self._iter_media_elems(chain):
                 filled = self._fill_official(elem, results, paths)
                 if not filled or not filled[0]:
@@ -1056,10 +1085,8 @@ class ParallelMediaRecognizer:
                 new_text = self._fill_official_text(text, mtype, desc, p)
                 if new_text != text:
                     text = new_text
-                    replaced = True
-            if replaced:
-                return text
-        # chain 无 Image/Sticker 命中：退回标识符填充（Record / 嵌套链 / 兼容）
+            # 即使 Image/Sticker 已替换，也继续做标识符填充（同条消息可能同时含
+            # Record 语音占位；_fill_text 幂等，不会重复替换已填好的描述）
         return self._fill_text(text, results, paths)
 
     @staticmethod
@@ -1281,16 +1308,25 @@ class ParallelMediaRecognizer:
                 # 预取并发隔离：先落盘（URL 失效免疫，识别直接吃本地字节），识别只占
                 # 预取专用信号量 —— 不占用 stage2/stage3 关键路径的会话级/全局级信号量
                 try:
-                    await self._persist_media(info.get("elem"), md5)
+                    async with self._prefetch_dl_sem:
+                        await asyncio.wait_for(
+                            self._persist_media(info.get("elem"), md5),
+                            timeout=max(1.0, self.download_timeout + 1.0))
                 except Exception:
                     pass
                 # 预取独立超时（默认 30s，短于 media_timeout）：超时项长时间占满预取
                 # 槽位会饿死后续预取；stage2/stage3 仍吃完整 media_timeout（见 else 分支）
                 eff_timeout = min(self.media_timeout, self.vlm_prefetch_timeout)
-                async with self._prefetch_sem:
+                deadline = time.monotonic() + eff_timeout
+                desc = None
+                await asyncio.wait_for(self._prefetch_sem.acquire(), timeout=eff_timeout)
+                try:
+                    remain = max(0.1, deadline - time.monotonic())
                     desc = await asyncio.wait_for(
                         self._describe_image(info["elem"], sess_sid, media_id=media_id,
-                                             source=source), eff_timeout)
+                                             source=source), remain)
+                finally:
+                    self._prefetch_sem.release()
             else:
                 sess_sem = self._session_sem(self._session_img_sems, sess_sid, self.vlm_max_parallel_per_session)
                 # 三层限流：批次级 → 会话级 → 全局级（固定获取顺序，无死锁）
@@ -1348,12 +1384,22 @@ class ParallelMediaRecognizer:
             if info.get("_prefetch"):
                 # 预取并发隔离（与 _describe_one 同理）：先落盘 + 只占预取专用信号量
                 try:
-                    await self._persist_media(info.get("elem"), md5)
+                    async with self._prefetch_dl_sem:
+                        await asyncio.wait_for(
+                            self._persist_media(info.get("elem"), md5),
+                            timeout=max(1.0, self.download_timeout + 1.0))
                 except Exception:
                     pass
-                async with self._prefetch_sem:
+                eff_timeout = min(self.media_timeout, self.vlm_prefetch_timeout)
+                deadline = time.monotonic() + eff_timeout
+                text = None
+                await asyncio.wait_for(self._prefetch_sem.acquire(), timeout=eff_timeout)
+                try:
+                    remain = max(0.1, deadline - time.monotonic())
                     text = await asyncio.wait_for(
-                        speech_to_text(client=stt_client, record=info["elem"]), self.media_timeout)
+                        speech_to_text(client=stt_client, record=info["elem"]), remain)
+                finally:
+                    self._prefetch_sem.release()
             else:
                 sess_sem = self._session_sem(self._session_aud_sems, sess_sid, self.stt_max_parallel_per_session)
                 # 三层限流：批次级 → 会话级 → 全局级（固定获取顺序，无死锁）
@@ -1659,14 +1705,15 @@ class ParallelMediaRecognizer:
             def _anchor_of(elem, mtype, path, mid=None):
                 # 锚点必须跟随元素**当前**的 caption：渲染用的是 `[Image {caption}, file_path: p]`，
                 # caption 为空 → `[Image , file_path: p]`；失败占位 → `[Image (未识别), file_path: p]`。
-                # 否则「失败后重试」会因为锚点对不上而永远救不回来。
+                # 3.5.2 起 Sticker 同样带 file_path（message_formatter._format_image_with_path），
+                # 所以 Sticker 锚点也必须带路径，否则失败重试永远对不上。
                 _cap = str(getattr(elem, "caption", None) or "")
                 if mtype == "Image":
                     return f"[Image {_cap}, file_path: {path}]" if path else f"[Image {_cap}]"
                 if mtype == "Record":
                     # 语音走标识符路径（stage1 已把 Record 换成 Text [Record #id: ]）
                     return f"[Record #{mid}: ]" if mid else None
-                return f"[Sticker {_cap}]"
+                return f"[Sticker {_cap}, file_path: {path}]" if path else f"[Sticker {_cap}]"
 
             # ① 本会话暂存索引（我方 stage1 认领过的媒体）
             # 准入条件：**元素必须真的出现在本批次消息链里**。
@@ -1928,10 +1975,22 @@ class ParallelMediaRecognizer:
         if mtype == "Image":
             filled = f"[Image {desc}, file_path: {p}]" if p else f"[Image {desc}]"
             if p:
-                text = text.replace(f"[Image , file_path: {p}]", filled, 1)
+                anchor = f"[Image , file_path: {p}]"
+                if anchor in text:
+                    return text.replace(anchor, filled, 1)
+            # 落盘失败/无路径/历史格式：只替换第一个空占位（不能再无条件第二次 replace，
+            # 否则会把 A 图的描述注入同消息里 B 图的 [Image ] 空占位）
             return text.replace("[Image ]", filled, 1)
         filled = f"[Sticker {desc}, file_path: {p}]" if p else f"[Sticker {desc}]"
-        return text.replace("[Sticker ]", filled, 1)
+        if p:
+            anchor = f"[Sticker , file_path: {p}]"
+            if anchor in text:
+                return text.replace(anchor, filled, 1)
+        if "[Sticker ]" in text:
+            return text.replace("[Sticker ]", filled, 1)
+        # 3.5.2+ Sticker 空占位自带 file_path（路径可能与当前路径不同）：正则兜底第一处
+        return re.sub(r"\[Sticker\s*(?:,\s*file_path:\s*[^\]\n]+)?\]",
+                      lambda _m: filled, text, count=1)
 
     def _fill_chain(self, chain, results: dict, paths: Optional[dict] = None):
         """回填 chain：Image/Sticker 元素写回 caption（元素保留）；Text 内 Record/历史标识符替换。"""
@@ -2078,7 +2137,7 @@ class ParallelMediaRecognizer:
                 if not desc:
                     continue
                 out.append(text[last:m.start()])
-                out.append(f"[Sticker {desc}]" if kind == "Sticker"
+                out.append(f"[Sticker {desc}, file_path: {path}]" if kind == "Sticker"
                            else f"[Image {desc}, file_path: {path}]")
                 last = m.end()
                 fixed += 1
@@ -2097,6 +2156,15 @@ class ParallelMediaRecognizer:
             # 写进持久缓存（message_manager.py），读到一律视为未命中
             if desc and not self._is_valid_desc(desc):
                 return None
+            if desc and row is not None:
+                # 与框架 ImageDescCache.get 同口径：命中时刷新 count/last_seen，
+                # 否则插件写入项 count 恒为 1，15 天后会被清理规则删掉（再付费识别）
+                try:
+                    await self.ctx.db.update_image_desc_cache(
+                        md5, count=int(row.get("count") or 0) + 1,
+                        last_seen=int(time.time()))
+                except Exception:
+                    pass
             return desc
         except Exception:
             return None
@@ -2201,6 +2269,9 @@ class ParallelMediaRecognizer:
                 # 恢复专用：临时目录中的已有字节只读盘复制，不重新下载 URL。
                 b64 = await asyncio.to_thread(
                     lambda: base64.b64encode(Path(old).read_bytes()).decode())
+            elif file_type == "path" and getattr(elem, "file", None):
+                b64 = await asyncio.to_thread(
+                    lambda: base64.b64encode(Path(elem.file).read_bytes()).decode())
             else:
                 b64 = await asyncio.wait_for(elem.to_base64(), timeout=self.download_timeout)
             if not b64:
