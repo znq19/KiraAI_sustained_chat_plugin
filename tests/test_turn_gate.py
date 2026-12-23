@@ -212,11 +212,29 @@ async def g3_disabled_legacy(plugin_dir):
     return {"G3 闸门关闭（旧框架）按原窗口 flush": ok}
 
 
+async def g5_session_deleted_cleanup(plugin_dir):
+    mod = load_main(plugin_dir)
+    plug, buf, proc = make_plugin(mod)
+    plug.batch_started[SID] = True
+    plug.batch_count[SID] = 3
+    plug.session_events[SID] = asyncio.Event()
+    task = asyncio.create_task(asyncio.sleep(10))
+    plug.session_tasks[SID] = task
+    plug._merge_last_at[SID] = 1.0
+    await plug._on_session_deleted_cleanup(SimpleNamespace(payload={"session": SID}))
+    await asyncio.sleep(0)
+    ok = (SID not in plug.batch_started and SID not in plug.batch_count
+          and SID not in plug.session_events and SID not in plug.session_tasks
+          and SID not in plug._merge_last_at and task.cancelled())
+    await plug.terminate()
+    return {"G5 会话删除清理 per-sid 状态并取消 debounce 任务": ok}
+
 SCENARIOS = [
     ("G1 轮次闸门延后 flush", g1_turn_gate),
     ("G2 闸门模式按上限拆批", g2_split_by_max),
     ("G3 关闭闸门保持旧行为", g3_disabled_legacy),
     ("G4 外部 stop 后闸门释放", g4_stopped_event_releases_gate),
+    ("G5 会话删除清理 per-sid 状态", g5_session_deleted_cleanup),
 ]
 
 

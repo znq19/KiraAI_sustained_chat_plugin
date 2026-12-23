@@ -310,6 +310,8 @@ class TurnGate:
         """调用 ctx.flush_session_messages 前占位，防止 flush 途中并发再 flush。"""
         if not self.enabled or not sid:
             return
+        if len(self._active) > 512:
+            self.prune_expired()
         st = self._active.get(sid)
         if st is None:
             self._active[sid] = {"event_id": None, "since": self._now()}
@@ -380,6 +382,22 @@ class TurnGate:
     def clear(self, sid: str) -> None:
         self._active.pop(sid, None)
         self._force.discard(sid)
+
+    def prune_expired(self) -> None:
+        """清理已过期/已 stop 的轮次残留（长跑多会话时防字典无界增长）。"""
+        if not self.enabled or not self._active:
+            return
+        now = self._now()
+        for _sid in list(self._active):
+            st = self._active.get(_sid)
+            if st is None:
+                continue
+            ev = st.get("event")
+            if ev is not None and getattr(ev, "is_stopped", False):
+                self._active.pop(_sid, None)
+                continue
+            if self._expired(_sid, now):
+                self._active.pop(_sid, None)
 
     def clear_all(self) -> None:
         self._active.clear()

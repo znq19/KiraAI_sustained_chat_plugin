@@ -512,6 +512,7 @@ class DebouncePlugin(BasePlugin):
         self._ignore_ctx: dict = {}
 
     async def initialize(self):
+        self._ensure_session_deleted_subscription()
         logger.info("[Debounce] 插件已初始化")
         logger.info(f"[Debounce] 唤醒词: {self.waking_words}")
         logger.info(f"[Debounce] 接收非唤醒消息: {self.receive_unmentioned}")
@@ -771,6 +772,56 @@ class DebouncePlugin(BasePlugin):
         except Exception:
             pass
 
+    def _ensure_session_deleted_subscription(self):
+        try:
+            bus = getattr(self.ctx, "event_bus", None)
+            if bus is None or not hasattr(bus, "subscribe"):
+                return
+            if getattr(self, "_session_event_bus", None) is bus:
+                return
+            bus.subscribe("session_deleted", self._on_session_deleted_cleanup)
+            self._session_event_bus = bus
+        except Exception:
+            self._session_event_bus = None
+
+    async def _on_session_deleted_cleanup(self, event):
+        """会话删除时清理本插件 per-sid 状态/任务，避免长跑多会话内存累积。"""
+        try:
+            payload = getattr(event, "payload", {}) or {}
+            sess = payload.get("session") if isinstance(payload, dict) else None
+            sid = str(sess) if sess is not None else ""
+            if not sid:
+                return
+            for _name in ("sustain_tasks", "dm_sustain_tasks", "_watch_tasks"):
+                _m = getattr(self, _name, None)
+                if isinstance(_m, dict):
+                    _t = _m.pop(sid, None)
+                    if _t is not None and not _t.done():
+                        _t.cancel()
+            _t = self.session_tasks.pop(sid, None)
+            if _t is not None and not _t.done():
+                _t.cancel()
+            for _name in (
+                "session_events", "batch_started", "batch_count",
+                "_merge_first_at", "_merge_last_at", "_merge_anchor_uid",
+                "sustain_until", "sustain_count", "sustain_judged", "sustain_stopped",
+                "sustain_hit_ids", "dm_sustain_until", "dm_sustain_count",
+                "dm_sustain_retry_count", "dm_sustain_active",
+                "_watch_gen", "_watch_since", "_watch_events", "_watch_count",
+                "_watch_full", "_watch_reason", "_watch_first_at", "_watch_last_at",
+                "_watch_anchor_uid", "_dm_watch", "_dm_watch_epoch", "_dm_watch_reason",
+                "_muted_until", "_mute_reason", "_ignore_ctx",
+            ):
+                _m = getattr(self, _name, None)
+                if isinstance(_m, dict):
+                    _m.pop(sid, None)
+            try:
+                self.merge_scheduler.gate_clear(sid)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     def _migrate_waking_words_from(self, pm, src_pid: str):
         """首次启用时从框架「默认聊天」插件（default-chat）迁移唤醒词。
 
@@ -832,6 +883,13 @@ class DebouncePlugin(BasePlugin):
         # 还原框架 desc_img 接管 + 取消媒体缓存清理等后台任务（幂等）
         try:
             await self.media_recognizer.shutdown()
+        except Exception:
+            pass
+        try:
+            _bus = getattr(self, "_session_event_bus", None)
+            if _bus is not None:
+                _bus.unsubscribe("session_deleted", self._on_session_deleted_cleanup)
+                self._session_event_bus = None
         except Exception:
             pass
         # 3.5.1+ 轮次闸门：把仍留在缓冲里的积压批次在停用前发出（热重载不丢消息）
@@ -1330,6 +1388,16 @@ class DebouncePlugin(BasePlugin):
     def _clear_sustain_state(self, sid: str):
         """完全清除群聊持续状态（含连续计数）。"""
         self._clear_sustain_window(sid, keep_count=False)
+
+    def _add_sustain_hit(self, sid: str, mid) -> None:
+        """记录持续命中消息 id；有界（4096）防止长跑群无限累积。"""
+        try:
+            hits = self.sustain_hit_ids.setdefault(sid, set())
+            hits.add(mid)
+            if len(hits) > 4096:
+                hits.clear()
+        except Exception:
+            pass
 
     def _pending_batch_has_real_wake(self, sid: str) -> bool:
         """当前顺延中的批次是否含「真实唤醒」消息（@/唤醒词/引用回复）。
@@ -2195,7 +2263,7 @@ class DebouncePlugin(BasePlugin):
                     return
                 self.sustain_count[sid] += 1
                 if mid is not None:
-                    self.sustain_hit_ids.setdefault(sid, set()).add(mid)
+                    self._add_sustain_hit(sid, mid)
                 # 与机械命中路径保持一致：该消息标记为唤醒，后续停窗/积压判定
                 # （drop_sustain_pending / on_queue_merge_batch）才能凭 hit_ids 识别
                 # 它是「持续命中」而不是真实唤醒；否则 JEV 路径的命中批在停窗后
@@ -3149,7 +3217,7 @@ class DebouncePlugin(BasePlugin):
                                     self.sustain_count[sid] += 1
                                     _mid = getattr(event.message, "message_id", None)
                                     if _mid is not None:
-                                        self.sustain_hit_ids.setdefault(sid, set()).add(_mid)
+                                        self._add_sustain_hit(sid, _mid)
                                     self._clear_sustain_window(sid, keep_count=True)
                                     logger.debug(
                                         f"[Sustain] 群 {sid} 持续对话命中（per_message），连续次数 {self.sustain_count[sid]}"
@@ -3211,7 +3279,7 @@ class DebouncePlugin(BasePlugin):
                                         self.sustain_count[sid] += 1
                                         _mid = getattr(event.message, "message_id", None)
                                         if _mid is not None:
-                                            self.sustain_hit_ids.setdefault(sid, set()).add(_mid)
+                                            self._add_sustain_hit(sid, _mid)
                                         self._clear_sustain_window(sid, keep_count=True)
                                         logger.debug(
                                             f"[Sustain] 群 {sid} 持续对话命中（per_round），连续次数 {self.sustain_count[sid]}"
@@ -3599,7 +3667,22 @@ class DebouncePlugin(BasePlugin):
         event = self.session_events[sid]
         try:
             while True:
-                await event.wait()
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=600.0)
+                except asyncio.TimeoutError:
+                    # 空闲 10 分钟且无待处理批次 → 退出并释放每会话任务
+                    if not self.batch_started.get(sid, False):
+                        break
+                    try:
+                        _bl = self.ctx.message_processor.get_session_buffer_length(sid)
+                    except Exception:
+                        _bl = 0
+                    if _bl <= 0:
+                        self.batch_started.pop(sid, None)
+                        self.batch_count.pop(sid, None)
+                        self._adaptive_clear_batch(sid)
+                        break
+                    continue
                 event.clear()
                 flush_reason = "fixed"
                 forced = False
