@@ -1541,7 +1541,15 @@ class MediaAccessManager:
         payload = getattr(event, "payload", {}) or {}
         sid = payload.get("session") if isinstance(payload, dict) else None
         if sid:
-            await self.delete_session(str(sid))
+            sid = str(sid)
+            await self.delete_session(sid)
+            # 识别器侧内存索引也一并清理（隐私面 + 同 sid 重建不命中旧描述）
+            rec = getattr(self, "recognizer", None)
+            if rec is not None:
+                for attr in ("_results_pool", "_round_media", "_session_img_sems", "_session_aud_sems"):
+                    mapping = getattr(rec, attr, None)
+                    if isinstance(mapping, dict):
+                        mapping.pop(sid, None)
 
     async def delete_session(self, sid):
         """Delete only this session's metadata; shared content-hash bytes stay in LRU."""

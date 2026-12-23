@@ -21,6 +21,7 @@ SUITES = ["test_logger_level_guard.py", "test_guard_await.py", "test_guard_known
           "test_notice_injection_contract.py",
           "test_chat_env_render_contract.py",
           "test_supported_elements.py",
+          "test_core_352_compat.py", "test_turn_gate.py",
           "test_history_speaker_format.py"]
 
 rc = 0

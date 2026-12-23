@@ -52,6 +52,7 @@ class AdaptiveMergePolicy:
         # sid -> [base used, current window, anchor sender]
         self._windows: dict[str, list] = {}
         self._last_flush: dict[str, dict] = {}
+        self._last_prune = 0.0
 
     @staticmethod
     def _nonnegative(value) -> float:
@@ -123,18 +124,29 @@ class AdaptiveMergePolicy:
         return weighted[-1][0], min(16.0, total)
 
     def _profile(self, key: tuple[str, str], now: float) -> _Profile:
-        profile = self._profiles.get(key)
+        profile = self._profiles.pop(key, None)
         if profile is None:
             profile = _Profile()
-            self._profiles[key] = profile
         profile.touched = now
+        self._profiles[key] = profile          # 移到末尾 = LRU 最新
         return profile
 
-    def _prune(self) -> None:
-        if len(self._profiles) > self.MAX_PROFILES:
+    def _prune(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        over_profiles = len(self._profiles) > self.MAX_PROFILES
+        over_windows = len(self._windows) > self.MAX_SESSIONS
+        over_flush = len(self._last_flush) > self.MAX_SESSIONS
+        if not (over_profiles or over_windows or over_flush):
+            return
+        # 溢出后每条消息都排序 O(n log n) 会拖慢热路径：小溢出时最多 5s 节流一次，
+        # 大溢出（>64）立即清理。
+        big_overflow = (len(self._profiles) - self.MAX_PROFILES) > 64
+        if not big_overflow and now - self._last_prune < 5.0:
+            return
+        self._last_prune = now
+        if over_profiles:
             excess = len(self._profiles) - self.MAX_PROFILES
-            oldest = sorted(self._profiles, key=lambda k: self._profiles[k].touched)[:excess]
-            for key in oldest:
+            for key in list(self._profiles)[:excess]:
                 self._profiles.pop(key, None)
         for mapping in (self._windows, self._last_flush):
             while len(mapping) > self.MAX_SESSIONS:
@@ -171,7 +183,7 @@ class AdaptiveMergePolicy:
                 pooled = self._profile((sid, "*"), now)
                 pooled.samples.append((now, gap))
         profile.last_arrival = now
-        self._prune()
+        self._prune(now)
 
     def start_batch(self, sid: str, sender_id=None, now: float | None = None) -> float:
         """Compute the window for a new batch; callers retain it until flush."""
@@ -215,8 +227,9 @@ class AdaptiveMergePolicy:
         if user is not None and now < user.boost_until and user.boost_window > 0:
             window = max(window, user.boost_window)
         window = min(upper, max(lower, window))
+        self._windows.pop(sid, None)
         self._windows[sid] = [base, window, uid]
-        self._prune()
+        self._prune(now)
         return window
 
     def current_window(self, sid: str, sender_id=None, now: float | None = None) -> float:
@@ -244,13 +257,14 @@ class AdaptiveMergePolicy:
                    reason: str = "external", now: float | None = None) -> None:
         """Record batch formation time; LLM queueing/latency is intentionally excluded."""
         now = time.monotonic() if now is None else now
+        self._last_flush.pop(sid, None)
         self._last_flush[sid] = {
             "sender_id": None if sender_id is None else str(sender_id),
             "last_message_at": now if last_message_at is None else last_message_at,
             "flushed_at": now,
             "reason": str(reason or "external"),
         }
-        self._prune()
+        self._prune(now)
 
     def clear_flush(self, sid: str) -> None:
         self._last_flush.pop(sid, None)

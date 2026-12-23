@@ -132,28 +132,35 @@ from core.provider import LLMResponse
 
 class BufferedMsgShim:
     """把批次里的 KiraIMMessage 包装成与「缓冲中 KiraMessageEvent」相同的访问形状
-    （``.message`` / ``.message_types`` / ``.adapter`` / ``.session`` / ``.is_group_message()``），
+    （``.message`` / ``.supported_elements`` / ``.message_types`` / ``.adapter`` /
+    ``.session`` / ``.is_group_message()``），
     使"从批次还原回会话缓冲"的消息与正常入队消息对后续 flush 完全等价。
 
-    框架 flush_session_messages 只从缓冲元素上取这四个属性
-    （``messages=[m.message for m in pending]``，adapter/session/message_types 取最后一条，
-    见 core/message_manager.py 的 flush_session_messages），故 shim 足够。
-    与 Midflight 插件的同名 shim 保持完全一致。
+    框架 flush_session_messages 只从缓冲元素上取这几个属性
+    （``messages=[m.message for m in pending]``，adapter/session/supported_elements
+    取最后一条，见 core/workflow/src/im/batching.py 与 core/message_manager.py），
+    故 shim 足够。与 Midflight 插件的同名 shim 保持完全一致（含双世代字段名）。
 
     ⚠ 为什么需要它：批次是在框架 flush 时由 ``buffer.flush()`` 生成的（消息已被弹出缓冲），
     任何"掐掉批次"的插件如果不把消息还原回缓冲，就等于把它们彻底丢掉
     （既不会进 LLM、也不在缓冲里，之后任何一轮都看不到）。
     """
 
-    __slots__ = ("message", "message_types", "adapter", "session", "_is_group")
+    __slots__ = ("message", "supported_elements", "message_types",
+                 "adapter", "session", "_is_group")
 
     def __init__(self, message, batch_event):
         self.message = message
-        # 双世代：3.0 字段名 supported_elements（2.x=message_types，GA 里旧名是弃用别名属性）
-        _mt = getattr(batch_event, "supported_elements", None)
-        if _mt is None:
-            _mt = getattr(batch_event, "message_types", None)
-        self.message_types = _mt
+        # 双世代：3.0+ 字段名 supported_elements（2.x=message_types）。
+        # 两个属性都必须暴露：3.5.x 的 publish_buffered_messages 只读
+        # last_event.supported_elements；2.x 读 message_types。缺新名会在
+        # flush 弹出缓冲后抛 AttributeError，导致整批消息丢失。
+        _els = getattr(batch_event, "supported_elements", None)
+        if _els is None:
+            _els = getattr(batch_event, "message_types", None)
+        _els = list(_els) if _els is not None else []
+        self.supported_elements = _els
+        self.message_types = _els
         self.adapter = getattr(batch_event, "adapter", None)
         self.session = getattr(batch_event, "session", None)
         try:
@@ -190,6 +197,215 @@ def restore_messages_to_buffer(ctx, sid: str, messages: list, batch_event=None) 
     except Exception:
         logger.exception("[QueueMerge] 批次消息还原回缓冲失败（这批消息会丢）")
         return 0
+
+
+def framework_serializes_turns() -> bool:
+    """检测框架是否对同一会话的批次轮次做串行化（KiraAI v3.5.1+ PR #540）。
+
+    3.5.1 起 DefaultIMWorkflow.handle_batch_event 用 per-session asyncio.Lock 包住
+    整条批次管线（Prepare→Finalize），同一会话的后续批次必须等上一轮结束才会
+    进入 ON_IM_BATCH_MESSAGE。旧版“并发批次进入钩子 → stop 进 pending”的模型
+    不再成立，队列合并必须改走消息缓冲层的轮次闸门。
+
+    探测：优先看工作流类是否带 _get_session_lock / _session_turn_locks；
+    取不到时退回版本号（>= 3.5.1）。
+    """
+    try:
+        from core.workflow.src.im.workflow import DefaultIMWorkflow as _W
+        if hasattr(_W, "_get_session_lock"):
+            return True
+        code = getattr(getattr(_W, "handle_batch_event", None), "__code__", None)
+        if code is not None:
+            names = set(code.co_names)
+            if "_get_session_lock" in names or "_session_turn_locks" in names:
+                return True
+    except Exception:
+        pass
+    try:
+        from core.config.default import VERSION as _V
+        parts = []
+        for part in str(_V).lstrip("vV").split(".")[:3]:
+            digits = "".join(ch for ch in part if ch.isdigit())
+            parts.append(int(digits) if digits else 0)
+        while len(parts) < 3:
+            parts.append(0)
+        return tuple(parts) >= (3, 5, 1)
+    except Exception:
+        return False
+
+
+class TurnGate:
+    """3.5.1+ 会话轮次闸门：把积压合并从批次层前移到消息缓冲层。
+
+    一轮未结束时阻止插件 flush 新批次，让消息留在 SessionBuffer；轮次结束
+    （ON_FINAL_RESULT / 末步 stop / stall 兜底）后一次性 flush，得到包含全部
+    积压消息的单一批次（按 max_merge_messages / max_merge_est_tokens / 媒体上限
+    拆批）。只在事件循环线程内读写，无锁；所有状态按 sid 保存并在轮次结束、
+    批次被拦停或超时后清理。
+    """
+
+    # 刚发布批次、还没进入 ON_IM_BATCH_MESSAGE 的临时占位有效期（秒）。
+    # 正常路径毫秒级进入钩子；超过说明批次被别的插件在 Prepare 阶段拦停。
+    PROVISIONAL_TTL = 10.0
+    # 未配置 stall 超时时的保底（秒）
+    DEFAULT_STALL = 180.0
+
+    def __init__(self, stall_timeout: Optional[float] = None,
+                 enabled: Optional[bool] = None):
+        self.enabled = framework_serializes_turns() if enabled is None else bool(enabled)
+        if stall_timeout is None:
+            self.stall_timeout = self.DEFAULT_STALL
+            return
+        try:
+            st = float(stall_timeout)
+        except (TypeError, ValueError):
+            st = 0.0
+        # 0 显式表示「关闭兜底」（与 inflight_stall_timeout=0 语义一致）
+        self.stall_timeout = max(0.0, st)
+        # sid -> {"event_id": str|None, "since": monotonic}
+        self._active: dict[str, dict] = {}
+        self._force: set[str] = set()
+
+    @staticmethod
+    def _now() -> float:
+        return time.monotonic()
+
+    def _expired(self, sid: str, now: float) -> bool:
+        st = self._active.get(sid)
+        if st is None:
+            return True
+        limit = self.PROVISIONAL_TTL if st.get("event_id") is None else self.stall_timeout
+        return limit > 0 and (now - st.get("since", now)) >= limit
+
+    def is_active(self, sid: str) -> bool:
+        if not self.enabled or not sid:
+            return False
+        st = self._active.get(sid)
+        if st is None:
+            return False
+        # 批次在本轮更晚阶段被其它插件 stop（如 KSM 组队列 LOW 钩子）：不会再有
+        # 收尾事件 → 立即放行闸门，避免等 stall 超时（180s）才释放会话
+        ev = st.get("event")
+        if ev is not None and getattr(ev, "is_stopped", False):
+            self._active.pop(sid, None)
+            return False
+        now = self._now()
+        if self._expired(sid, now):
+            self._active.pop(sid, None)
+            return False
+        return True
+
+    def remaining(self, sid: str) -> float:
+        if not self.enabled or not sid:
+            return 0.0
+        st = self._active.get(sid)
+        if st is None:
+            return 0.0
+        limit = self.PROVISIONAL_TTL if st.get("event_id") is None else self.stall_timeout
+        if limit <= 0:
+            return 0.0
+        return max(0.0, limit - (self._now() - st.get("since", self._now())))
+
+    def note_flush_pending(self, sid: str) -> None:
+        """调用 ctx.flush_session_messages 前占位，防止 flush 途中并发再 flush。"""
+        if not self.enabled or not sid:
+            return
+        if len(self._active) > 512:
+            self.prune_expired()
+        st = self._active.get(sid)
+        if st is None:
+            self._active[sid] = {"event_id": None, "since": self._now()}
+        elif st.get("event_id") is None:
+            st["since"] = self._now()
+
+    def abort_flush_pending(self, sid: str) -> None:
+        """flush 未发布批次（空缓冲/异常）→ 撤销临时占位。"""
+        if not self.enabled or not sid:
+            return
+        st = self._active.get(sid)
+        if st is not None and st.get("event_id") is None:
+            self._active.pop(sid, None)
+
+    def note_batch_entered(self, sid: str, event_id: str, event=None) -> None:
+        if not self.enabled or not sid:
+            return
+        st = {"event_id": event_id, "since": self._now()}
+        if event is not None:
+            st["event"] = event
+        self._active[sid] = st
+
+    def note_batch_stopped(self, sid: str, event_id: str | None = None) -> None:
+        if not self.enabled or not sid:
+            return
+        st = self._active.get(sid)
+        if st is None:
+            return
+        if event_id is None or st.get("event_id") in (None, event_id):
+            self._active.pop(sid, None)
+
+    def note_activity(self, sid: str) -> None:
+        if not self.enabled or not sid:
+            return
+        st = self._active.get(sid)
+        if st is not None and st.get("event_id") is not None:
+            st["since"] = self._now()
+
+    def note_turn_end(self, sid: str, event_id: str | None = None) -> bool:
+        """轮次结束；返回 True 表示此前确实有活动轮次被本次释放。"""
+        if not self.enabled or not sid:
+            return False
+        st = self._active.get(sid)
+        if st is None:
+            return False
+        eid = st.get("event_id")
+        if event_id is not None and eid is not None and eid != event_id:
+            return False
+        self._active.pop(sid, None)
+        return True
+
+    def force(self, sid: str) -> None:
+        if self.enabled and sid:
+            self._force.add(sid)
+
+    def has_force(self, sid: str) -> bool:
+        return sid in self._force
+
+    def take_force(self, sid: str) -> bool:
+        if sid in self._force:
+            self._force.discard(sid)
+            return True
+        return False
+
+    def drop_force(self, sid: str) -> None:
+        self._force.discard(sid)
+
+    def clear(self, sid: str) -> None:
+        self._active.pop(sid, None)
+        self._force.discard(sid)
+
+    def prune_expired(self) -> None:
+        """清理已过期/已 stop 的轮次残留（长跑多会话时防字典无界增长）。"""
+        if not self.enabled or not self._active:
+            return
+        now = self._now()
+        for _sid in list(self._active):
+            st = self._active.get(_sid)
+            if st is None:
+                continue
+            ev = st.get("event")
+            if ev is not None and getattr(ev, "is_stopped", False):
+                self._active.pop(_sid, None)
+                continue
+            if self._expired(_sid, now):
+                self._active.pop(_sid, None)
+
+    def clear_all(self) -> None:
+        self._active.clear()
+        self._force.clear()
+
+    def snapshot(self) -> dict:
+        return {"enabled": self.enabled, "active": len(self._active),
+                "forced": len(self._force)}
 
 
 @dataclass
@@ -283,6 +499,8 @@ class BatchMergeScheduler:
         # 兜底节拍的唤醒信号（见 _ensure_task_locked / _tick_loop）：
         # 有 pending 时立刻唤醒重算截止点，空闲时按 _next_watch_delay 懒睡
         self._tick_wake = asyncio.Event()
+        # 3.5.1+ 会话轮次闸门（与旧 pending 状态机互斥：gate_enabled 时走缓冲层合并）
+        self.turn_gate = TurnGate(self.inflight_stall_timeout)
 
     # ================= 动态攒批窗口与条数上限 =================
 
@@ -316,6 +534,157 @@ class BatchMergeScheduler:
             return max(0.1, float(self.adaptive_policy.current_window(sid)))
         return 0.0
 
+    # ================= 3.5.1+ 会话轮次闸门（缓冲层积压合并） =================
+
+    @property
+    def gate_enabled(self) -> bool:
+        """3.5.1+ 且队列合并开关开启时，走消息缓冲层轮次闸门。"""
+        gate = getattr(self, "turn_gate", None)
+        return bool(self.enabled and gate is not None and gate.enabled)
+
+    def gate_blocks(self, sid: str) -> bool:
+        if not self.gate_enabled:
+            return False
+        return self.turn_gate.is_active(sid)
+
+    def gate_remaining(self, sid: str) -> float:
+        if not self.gate_enabled:
+            return 0.0
+        return self.turn_gate.remaining(sid)
+
+    def gate_note_flush_pending(self, sid: str) -> None:
+        if self.gate_enabled:
+            self.turn_gate.note_flush_pending(sid)
+
+    def gate_abort_flush(self, sid: str) -> None:
+        if self.gate_enabled:
+            self.turn_gate.abort_flush_pending(sid)
+
+    def gate_note_batch_entered(self, sid: str, event_id: str, event=None) -> None:
+        if self.gate_enabled:
+            self.turn_gate.note_batch_entered(sid, event_id, event)
+
+    def gate_note_batch_stopped(self, sid: str, event_id: str | None = None) -> None:
+        if self.gate_enabled:
+            self.turn_gate.note_batch_stopped(sid, event_id)
+
+    def gate_note_activity(self, sid: str) -> None:
+        if self.gate_enabled:
+            self.turn_gate.note_activity(sid)
+
+    def gate_note_turn_end(self, sid: str, event_id: str | None = None) -> bool:
+        if not self.gate_enabled:
+            return False
+        return self.turn_gate.note_turn_end(sid, event_id)
+
+    def gate_force(self, sid: str) -> None:
+        if self.gate_enabled:
+            self.turn_gate.force(sid)
+
+    def gate_has_force(self, sid: str) -> bool:
+        return bool(self.gate_enabled and self.turn_gate.has_force(sid))
+
+    def gate_take_force(self, sid: str) -> bool:
+        if not self.gate_enabled:
+            return False
+        return self.turn_gate.take_force(sid)
+
+    def gate_drop_force(self, sid: str) -> None:
+        if self.gate_enabled:
+            self.turn_gate.drop_force(sid)
+
+    def gate_clear(self, sid: str) -> None:
+        if self.gate_enabled:
+            self.turn_gate.clear(sid)
+
+    def gate_pending_sids(self) -> set:
+        if not self.gate_enabled:
+            return set()
+        return set(self.turn_gate._active) | set(self.turn_gate._force)
+
+    def gate_clear_all(self) -> None:
+        try:
+            self.turn_gate.clear_all()
+        except Exception:
+            pass
+
+    def _event_has_media(self, item) -> bool:
+        """单个缓冲事件/消息是否含图片、表情或语音。"""
+        msg = getattr(item, "message", item)
+        if getattr(msg, "_pir_media", None) or getattr(msg, "_pir_images", None):
+            return True
+        for elem in getattr(msg, "chain", None) or []:
+            if isinstance(elem, (Image, Sticker, Record)):
+                return True
+        return False
+
+    def _estimate_event_tokens(self, item, ratio: float) -> int:
+        msg = getattr(item, "message", item)
+        text = getattr(msg, "message_str", None) or ""
+        if not text:
+            parts = []
+            for elem in getattr(msg, "chain", None) or []:
+                t = getattr(elem, "text", None)
+                if t:
+                    parts.append(str(t))
+                else:
+                    cap = getattr(elem, "caption", None)
+                    if cap:
+                        parts.append(str(cap))
+            text = "".join(parts)
+        try:
+            return int(len(text) / ratio) if ratio > 0 else 0
+        except Exception:
+            return 0
+
+    def gate_flush_filter(self):
+        """gate 模式按上限生成 flush 过滤谓词；无上限时返回 None（不拆批）。
+
+        保留配置语义：max_merge_messages（消息数）、max_merge_est_tokens（估算 token）、
+        media_preprocess_max_batches（单批含媒体消息数）。余下消息留在缓冲，等下一轮
+        结束后的闸门 flush 继续发送（等价旧 pending 拆批后留待下轮）。
+        """
+        max_msgs = self._max_merge_messages_allowed()
+        if self.max_merge_batches_limit > 0:
+            # 3.5.1+ 闸门模式下“批次”已被缓冲合并成一批；把批次数上限折算为
+            # 消息数上限（每批约 max_buffer_messages 条），避免该配置静默失效。
+            try:
+                _batch_msgs = self.max_merge_batches_limit * max(1, self._buffer_cap())
+                max_msgs = min(max_msgs, _batch_msgs) if max_msgs else _batch_msgs
+            except Exception:
+                pass
+        max_tokens = self.max_merge_est_tokens
+        media_limit = self.media_preprocess_max_batches if self.media_preprocess_enabled else 0
+        if not max_msgs and not max_tokens and not media_limit:
+            return None
+        ratio = max(1.0, float(self.token_est_ratio or 2.0))
+        state = {"count": 0, "tokens": 0, "media": 0, "closed": False}
+
+        def _pred(event) -> bool:
+            try:
+                if state["closed"]:
+                    return False
+                if max_msgs and state["count"] >= max_msgs:
+                    state["closed"] = True
+                    return False
+                has_media = self._event_has_media(event)
+                if media_limit and has_media and state["media"] >= media_limit:
+                    state["closed"] = True
+                    return False
+                toks = self._estimate_event_tokens(event, ratio) if max_tokens else 0
+                if max_tokens and state["count"] > 0 and state["tokens"] + toks > max_tokens:
+                    state["closed"] = True
+                    return False
+                state["count"] += 1
+                state["tokens"] += toks
+                if has_media:
+                    state["media"] += 1
+                return True
+            except Exception:
+                return state["count"] == 0
+
+        return _pred
+
     # ================= 调试日志 =================
 
     def _log(self, sid: str, msg: str):
@@ -330,6 +699,12 @@ class BatchMergeScheduler:
         if not self.enabled:
             return
         sid = event.session.sid
+        if self.gate_enabled:
+            # 3.5.1+：框架已用 per-session 轮次锁串行批次，不会再有并发批次
+            # 进入钩子。这里只登记“本会话有一轮在跑”，积压由 main 的缓冲闸门
+            # 留在 SessionBuffer 里，轮次结束后合并 flush。
+            self.turn_gate.note_batch_entered(sid, event.event_id, event)
+            return
         _push_now = None
         async with self._lock:
             # 自己推送的（合并/重放）批次：_qm_self 自发布标记直接放行（双保险，
@@ -384,8 +759,11 @@ class BatchMergeScheduler:
         即结束（无最终文本收尾），同样标记，避免等卡死兜底（默认 180s）才推送 pending。"""
         if not self.enabled:
             return
+        sid = event.session.sid
+        if self.gate_enabled:
+            self.turn_gate.note_activity(sid)
+            return
         async with self._lock:
-            sid = event.session.sid
             if self._inflight.get(sid) == event.event_id:
                 self._inflight_since[sid] = time.time()  # 活动心跳（含工具中间步）
                 if not resp.tool_calls:
@@ -406,6 +784,9 @@ class BatchMergeScheduler:
         if not self.enabled:
             return
         sid = event.session.sid
+        if self.gate_enabled:
+            self.turn_gate.note_activity(sid)
+            return
         need_push = False
         async with self._lock:
             # 锁内只判定；真正的二次校验在 _push_pending 锁内再做（双保险）
@@ -436,6 +817,9 @@ class BatchMergeScheduler:
             sid = event.session.sid
         except Exception:
             return
+        if self.gate_enabled:
+            # 轮次结束由宿主 main 统一处理（释放闸门 + 合并 flush 缓冲）
+            return
         if self._inflight.get(sid) != event.event_id:
             return
         self._log(sid, f"ON_FINAL_RESULT 兜底：本轮 {event.event_id} 结束，检查 pending")
@@ -454,6 +838,16 @@ class BatchMergeScheduler:
         except Exception:
             return False
 
+    def _current_max_steps(self) -> int:
+        """每次现读 max_tool_loop（与框架同源；WebUI 改配置无需重载）。"""
+        try:
+            value = self.ctx.config.get_config("bot_config.agent.max_tool_loop")
+            if value is not None:
+                return int(value)
+        except Exception:
+            pass
+        return int(getattr(self, "max_steps", 2) or 2)
+
     def _is_last_step(self, resp: LLMResponse) -> bool:
         """agent_step_index 是否已达最大步数（框架最后一步）。
 
@@ -464,7 +858,7 @@ class BatchMergeScheduler:
         """
         idx = getattr(resp, "agent_step_index", None)
         try:
-            return idx is not None and int(idx) >= self.max_steps
+            return idx is not None and int(idx) >= self._current_max_steps()
         except (TypeError, ValueError):
             return False
 
@@ -622,12 +1016,15 @@ class BatchMergeScheduler:
 
     def _estimate_tokens(self, batches: list[PendingBatch]) -> int:
         """粗略估算 token：文本字符数 / 估算系数。"""
-        ratio = max(1, int(self.token_est_ratio))
+        try:
+            ratio = max(1.0, float(self.token_est_ratio or 2.0))
+        except (TypeError, ValueError):
+            ratio = 2.0
         total = 0
         for pb in batches:
             for m in pb.batch.messages:
                 msg_str = getattr(m, "message_str", None) or ""
-                total += len(msg_str) // ratio
+                total += int(len(msg_str) / ratio)
         return total
 
     def _has_media(self, pb: PendingBatch) -> bool:
@@ -671,7 +1068,8 @@ class BatchMergeScheduler:
             # 必须继承原批次的 model_group（框架：自定义模型组，未设则回退默认 LLM）。
             # 不继承会让「会话级模型组」的批次被合并后静默改用默认模型。
             model_group=list(getattr(last, "model_group", None) or []),
-            extra={"merged_from": [b.batch.event_id for b in batches],
+            extra={**(getattr(last, "extra", None) or {}),
+                   "merged_from": [b.batch.event_id for b in batches],
                    "_qm_self": True},  # 自发布标记：on_batch_message 识别后无条件放行
         )
         return merged
@@ -731,8 +1129,8 @@ class BatchMergeScheduler:
         return delay
 
     async def _tick_loop(self):
-        try:
-            while True:
+        while True:
+            try:
                 self._tick_wake.clear()
                 try:
                     await asyncio.wait_for(self._tick_wake.wait(),
@@ -740,10 +1138,11 @@ class BatchMergeScheduler:
                 except asyncio.TimeoutError:
                     pass
                 await self._tick()
-        except asyncio.CancelledError:
-            return
-        except Exception:
-            logger.exception("[QueueMerge] tick loop error")
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception("[QueueMerge] tick loop error")
+                await asyncio.sleep(0.5)
 
     async def _tick(self):
         to_publish = []
@@ -784,7 +1183,7 @@ class BatchMergeScheduler:
                         # 动态自动窗口到点仅表示 merge-ready，绝不制造并发 LLM 批次。
                         if (not self._uses_dynamic_window() and self.max_merge_seconds > 0
                                 and now - pending[0].arrival_ts >= self.max_merge_seconds):
-                            self._log(sid, f"超时兜底：in-flight 未收尾且攒批到点，强制推送 pending")
+                            self._log(sid, "超时兜底：in-flight 未收尾且攒批到点，强制推送 pending")
                         else:
                             continue
                     else:
@@ -825,6 +1224,10 @@ class BatchMergeScheduler:
             self._inflight_event.clear()
             self._inflight_since.clear()
             self._final_marked.clear()
+        try:
+            self.turn_gate.clear_all()
+        except Exception:
+            pass
         if task and not task.done():
             task.cancel()
             try:

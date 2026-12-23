@@ -448,22 +448,40 @@ class HarassDetector:
         return self._build_notice(kind, user_id, n, conf)
 
     def _build_notice(self, kind: str, user_id: str, n: int, conf: dict) -> str:
-        tag = {"poke": "poke_ignore", "at": "at_ignore",
-               "keyword": "kw_ignore", "reply": "reply_ignore"}[kind]
         dur = conf["default_duration"]
         max_dur = conf["max_duration"] if conf["allow_bot_duration"] else dur
         dur_txt = f" (max {max_dur}s)" if conf["allow_bot_duration"] and max_dur > dur else ""
+        if kind == "poke":
+            # 只有 poke_ignore 独立标签（只挡戳一戳）
+            return (
+                f"[System: User {user_id} {kind} you {n} times in {int(conf['window'])}s. "
+                f"Reply with <poke_ignore>user:{user_id}|duration:{dur}</poke_ignore> to ignore this user's poke, "
+                f"<poke_ignore>all|duration:{dur}</poke_ignore> to ignore everyone's poke, "
+                f"or <poke_ignore>none</poke_ignore> to do nothing. "
+                f"Ignore lasts {dur}s by default{dur_txt}.]"
+            )
+        # at/keyword/reply 都走 <ignore>（type 指定信号；只注册了 ignore 标签）
         return (
             f"[System: User {user_id} {kind} you {n} times in {int(conf['window'])}s. "
-            f"Reply with <{tag}>user|duration:{dur}</{tag}> to ignore this user, "
-            f"<{tag}>all|duration:{dur}</{tag}> to ignore everyone, "
-            f"or <{tag}>none</{tag}> to do nothing. "
+            f"Reply with <ignore>user:{user_id}|type:{kind}|duration:{dur}</ignore> to ignore this user, "
+            f"<ignore>all|type:{kind}|duration:{dur}</ignore> to ignore everyone, "
+            f"or <ignore>none</ignore> to do nothing. "
             f"Ignore lasts {dur}s by default{dur_txt}.]"
         )
 
     # ---- 屏蔽 ----
 
+    def is_whitelisted(self, sid: str, user_id: Optional[str] = None) -> bool:
+        """白名单豁免：用户或会话在白名单中则不做任何检测/屏蔽。"""
+        if sid in self._whitelist_sessions or (sid == "*" and "*" in self._whitelist_sessions):
+            return True
+        if user_id is not None and user_id in self._whitelist_users:
+            return True
+        return False
+
     def is_ignored(self, sid: str, user_id: str, kind: str, now: float) -> bool:
+        if user_id is not None and self.is_whitelisted(sid, user_id):
+            return False
         # 全局屏蔽（所有会话所有用户）
         if self._ignored.get(("*", "*", kind), 0.0) > now:
             return True
@@ -488,15 +506,17 @@ class HarassDetector:
         # 白名单豁免（先于屏蔽检查）
         if user_id in self._whitelist_users or sid in self._whitelist_sessions:
             return False
-        for (s, uid, kind), until in self._ignored.items():
-            if until <= now:
-                continue
-            if kind == "poke":
-                # poke 屏蔽只挡戳一戳（通知事件），不拉黑普通消息
-                continue
-            if s == "*" or s == sid:
-                if uid == "*" or uid == user_id:
-                    return True
+        # O(1) 查表：只查 global/session × all/user × 非 poke 类型，避免每条消息
+        # 线性扫描整张 _ignored（活跃群可积累到数百上千条）
+        kinds = (*self.KINDS, "user_msgs", "bot_speech", "session_msgs")
+        for s in ("*", sid):
+            for uid in ("*", user_id):
+                for kind in kinds:
+                    if kind == "poke":
+                        # poke 屏蔽只挡戳一戳（通知事件），不拉黑普通消息
+                        continue
+                    if self._ignored.get((s, uid, kind), 0.0) > now:
+                        return True
         return False
 
     def apply_ignore(self, sid: str, user_id: str, kind: str, duration: int) -> str:
@@ -583,6 +603,10 @@ class HarassDetector:
                 kind_inline = p.split(":", 1)[1].strip() or kind
             elif p.startswith(("user_id:", "uid:")):
                 uid_inline = p.split(":", 1)[1].strip() or None
+        if kind_inline != "all" and kind_inline not in (
+            "poke", "at", "keyword", "reply", "user_msgs", "bot_speech", "session_msgs"
+        ):
+            return f"（未知屏蔽类型 {kind_inline}，未屏蔽）"
         if uid_inline is not None:
             return self.apply_ignore(sid, uid_inline, kind_inline, duration)
         if target == "user":
@@ -594,6 +618,22 @@ class HarassDetector:
         return ""
 
     def _last_trigger_user(self, sid: str, kind: str) -> Optional[str]:
+        if kind == "all":
+            # 未指定 type 的通用 user：取该会话最近一次触发者（按 deque 最新时间戳）
+            best_uid, best_ts = None, -1.0
+            for _k, _dq in (self._counts.get(sid) or {}).items():
+                try:
+                    for _ts, _u in _dq:
+                        if _ts > best_ts:
+                            best_ts, best_uid = _ts, _u
+                except Exception:
+                    continue
+            if best_uid:
+                return best_uid
+            for (_s, _k), _u in reversed(list(self._last_trigger_user_map.items())):
+                if _s == sid:
+                    return _u
+            return None
         # 优先用达阈值时记录的最近触发者（窗口已清空，deque 里可能没有）
         uid = self._last_trigger_user_map.get((sid, kind))
         if uid:
@@ -604,14 +644,19 @@ class HarassDetector:
                 return u
         return None
 
-    def unblock(self, sid: str, user_id: str, kind: str) -> str:
-        kinds = self.KINDS if kind == "all" else (kind,)
+    def unblock_count(self, sid: str, user_id: str, kinds) -> int:
+        """逐类解除屏蔽，返回实际移除条数（会话级用 user_id="*"）。"""
         removed = 0
         for k in kinds:
             key = (sid, user_id, k)
             if key in self._ignored:
                 self._ignored.pop(key, None)
                 removed += 1
+        return removed
+
+    def unblock(self, sid: str, user_id: str, kind: str) -> str:
+        kinds = self.KINDS if kind == "all" else (kind,)
+        removed = self.unblock_count(sid, user_id, kinds)
         if removed:
             return f"已解除 {user_id} 的 {kind} 屏蔽"
         return f"未找到 {user_id} 的 {kind} 屏蔽"
@@ -883,13 +928,35 @@ class NoticeMerger:
         except Exception as e:
             logger.warning(f"[Enhance] 通知合并 publish 异常: {e}")
 
-    def shutdown(self) -> None:
-        for task in self._flush_tasks.values():
+    async def shutdown_async(self) -> None:
+        """异步关闭：取消排队任务并等待在飞 publish 完成（不丢已发出的通知）。"""
+        for task in list(self._flush_tasks.values()):
             if not task.done():
                 task.cancel()
         self._flush_tasks.clear()
-        # 等待正在 publish 的任务完成（避免对已销毁 ctx 调用）
         if self._publish_tasks:
+            try:
+                await asyncio.gather(*self._publish_tasks, return_exceptions=True)
+            except Exception:
+                pass
+        self._publish_tasks.clear()
+        dropped = sum(len(v) for v in self._pending.values())
+        if dropped:
+            logger.debug(f"[Enhance] shutdown 丢弃未注入挂起通知 {dropped} 条")
+        self._pending.clear()
+
+    def shutdown(self) -> None:
+        """同步兜底（非事件循环环境/旧调用方）；运行中事件循环请用 shutdown_async。"""
+        for task in list(self._flush_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._flush_tasks.clear()
+        # 不在已运行的事件循环里调用 run_until_complete（会抛 RuntimeError）
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is None and self._publish_tasks:
             try:
                 asyncio.get_event_loop().run_until_complete(
                     asyncio.gather(*self._publish_tasks, return_exceptions=True)
@@ -965,21 +1032,21 @@ class ChatEnhanceEngine:
         self.dm_detect_user_msgs = bool(cfg.get("dm_detect_user_msgs", False))
         self.dm_detect_session_msgs = bool(cfg.get("dm_detect_session_msgs", False))
         self.detect_bot_speech = bool(cfg.get("detect_bot_speech", False))
-        self.user_msgs_window = _safe_float(cfg.get("user_msgs_window_seconds"), 60)
-        self.user_msgs_threshold = _safe_int(cfg.get("user_msgs_threshold"), 10)
-        self.session_msgs_window = _safe_float(cfg.get("session_msgs_window_seconds"), 60)
-        self.session_msgs_threshold = _safe_int(cfg.get("session_msgs_threshold"), 20)
-        self.dm_user_msgs_window = _safe_float(cfg.get("dm_user_msgs_window_seconds"), 60)
-        self.dm_user_msgs_threshold = _safe_int(cfg.get("dm_user_msgs_threshold"), 10)
-        self.dm_session_msgs_window = _safe_float(cfg.get("dm_session_msgs_window_seconds"), 60)
-        self.dm_session_msgs_threshold = _safe_int(cfg.get("dm_session_msgs_threshold"), 20)
-        self.bot_speech_window = _safe_float(cfg.get("bot_speech_window_seconds"), 300)
-        self.bot_speech_threshold = _safe_int(cfg.get("bot_speech_threshold"), 10)
+        self.user_msgs_window = max(1.0, _safe_float(cfg.get("user_msgs_window_seconds"), 60))
+        self.user_msgs_threshold = max(1, _safe_int(cfg.get("user_msgs_threshold"), 10))
+        self.session_msgs_window = max(1.0, _safe_float(cfg.get("session_msgs_window_seconds"), 60))
+        self.session_msgs_threshold = max(1, _safe_int(cfg.get("session_msgs_threshold"), 20))
+        self.dm_user_msgs_window = max(1.0, _safe_float(cfg.get("dm_user_msgs_window_seconds"), 60))
+        self.dm_user_msgs_threshold = max(1, _safe_int(cfg.get("dm_user_msgs_threshold"), 10))
+        self.dm_session_msgs_window = max(1.0, _safe_float(cfg.get("dm_session_msgs_window_seconds"), 60))
+        self.dm_session_msgs_threshold = max(1, _safe_int(cfg.get("dm_session_msgs_threshold"), 20))
+        self.bot_speech_window = max(1.0, _safe_float(cfg.get("bot_speech_window_seconds"), 300))
+        self.bot_speech_threshold = max(1, _safe_int(cfg.get("bot_speech_threshold"), 10))
         # 额外信号默认屏蔽时长（通知里建议 bot 使用的 duration；独立于各骚扰类别的 default_duration）
-        self.extra_default_duration = _safe_int(cfg.get("extra_default_duration"), 180)
+        self.extra_default_duration = max(1, _safe_int(cfg.get("extra_default_duration"), 180))
         # 额外信号独立钳制配置（不再兜落 poke 配置）
         self.extra_allow_bot_duration = bool(cfg.get("extra_allow_bot_duration", True))
-        self.extra_max_duration = _safe_int(cfg.get("extra_max_duration"), 300)
+        self.extra_max_duration = max(0, _safe_int(cfg.get("extra_max_duration"), 300))
         # bot_speech 检测后：通知教会话级拉黑标签（输入=拉黑当前会话）；关闭则仅提醒
         self.bot_speech_block_session = bool(cfg.get("bot_speech_block_session", True))
         self._extra_counts: dict[str, dict[str, deque]] = defaultdict(
@@ -1027,7 +1094,7 @@ class ChatEnhanceEngine:
                 await asyncio.wait_for(self._prune_task, timeout=3.0)
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 pass
-        self.merger.shutdown()
+        await self.merger.shutdown_async()
 
     # ---- 消息入口（宿主 handle_msg 调用） ----
 
@@ -1108,26 +1175,26 @@ class ChatEnhanceEngine:
         # 群聊走 detect_user_msgs/session_msgs + user/session_msgs_* 参数；
         # 私聊走 dm_detect_* + dm_* 参数，默认关。bot_speech 仅群聊。）
         if is_dm:
-            if self.dm_detect_user_msgs and not self.harass.is_ignored(sid, self._sender_id(event), "user_msgs", now):
+            if self.dm_detect_user_msgs and not self.harass.is_whitelisted(sid, self._sender_id(event)) and not self.harass.is_ignored(sid, self._sender_id(event), "user_msgs", now):
                 self._extra_counts[sid]["user_msgs"].append((now, self._sender_id(event)))
                 n = sum(1 for ts, u in self._extra_counts[sid]["user_msgs"] if ts >= now - self.dm_user_msgs_window and u == self._sender_id(event))
                 if n >= self.dm_user_msgs_threshold:
                     self._extra_counts[sid]["user_msgs"].clear()
                     self.merger.queue(sid, self._build_extra_notice("user_msgs", self._sender_id(event), n, self.dm_user_msgs_window, self.dm_user_msgs_threshold))
-            if self.dm_detect_session_msgs and not self.harass.is_ignored(sid, self._sender_id(event), "session_msgs", now):
+            if self.dm_detect_session_msgs and not self.harass.is_whitelisted(sid, self._sender_id(event)) and not self.harass.is_ignored(sid, self._sender_id(event), "session_msgs", now):
                 self._extra_counts[sid]["session_msgs"].append((now, self._sender_id(event)))
                 n = sum(1 for ts, _ in self._extra_counts[sid]["session_msgs"] if ts >= now - self.dm_session_msgs_window)
                 if n >= self.dm_session_msgs_threshold:
                     self._extra_counts[sid]["session_msgs"].clear()
                     self.merger.queue(sid, self._build_extra_notice("session_msgs", self._sender_id(event), n, self.dm_session_msgs_window, self.dm_session_msgs_threshold))
         else:
-            if self.detect_user_msgs and not self.harass.is_ignored(sid, self._sender_id(event), "user_msgs", now):
+            if self.detect_user_msgs and not self.harass.is_whitelisted(sid, self._sender_id(event)) and not self.harass.is_ignored(sid, self._sender_id(event), "user_msgs", now):
                 self._extra_counts[sid]["user_msgs"].append((now, self._sender_id(event)))
                 n = sum(1 for ts, u in self._extra_counts[sid]["user_msgs"] if ts >= now - self.user_msgs_window and u == self._sender_id(event))
                 if n >= self.user_msgs_threshold:
                     self._extra_counts[sid]["user_msgs"].clear()
                     self.merger.queue(sid, self._build_extra_notice("user_msgs", self._sender_id(event), n, self.user_msgs_window, self.user_msgs_threshold))
-            if self.detect_session_msgs and not self.harass.is_ignored(sid, self._sender_id(event), "session_msgs", now):
+            if self.detect_session_msgs and not self.harass.is_whitelisted(sid, self._sender_id(event)) and not self.harass.is_ignored(sid, self._sender_id(event), "session_msgs", now):
                 self._extra_counts[sid]["session_msgs"].append((now, self._sender_id(event)))
                 n = sum(1 for ts, _ in self._extra_counts[sid]["session_msgs"] if ts >= now - self.session_msgs_window)
                 if n >= self.session_msgs_threshold:
@@ -1305,8 +1372,7 @@ class ChatEnhanceEngine:
             return
         # 注入失败：通知放回队列，等待下次请求或短窗口兜底
         logger.warning("[Enhance] 通知注入最新用户消息失败，放回队列")
-        for item in items:
-            self.merger.queue(sid, item)
+        self.merger.queue(sid, "\n".join(items))
 
     def ensure_notice(self, req) -> None:
         """低位复核（宿主在低于第三方重建者的优先级调用，幂等）。
@@ -1372,12 +1438,13 @@ class ChatEnhanceEngine:
         if not self.detect_bot_speech or is_dm:
             return
         now = time.time()
-        if not self.harass.is_ignored(sid, "bot", "bot_speech", now):
-            self._extra_counts[sid]["bot_speech"].append((now, "bot"))
-            n = sum(1 for ts, _ in self._extra_counts[sid]["bot_speech"] if ts >= now - self.bot_speech_window)
-            if n >= self.bot_speech_threshold:
-                self._extra_counts[sid]["bot_speech"].clear()
-                self.merger.queue(sid, self._build_extra_notice("bot_speech", "bot", n, self.bot_speech_window, self.bot_speech_threshold))
+        if self.harass.is_whitelisted(sid) or self.harass.is_ignored(sid, "bot", "bot_speech", now):
+            return
+        self._extra_counts[sid]["bot_speech"].append((now, "bot"))
+        n = sum(1 for ts, _ in self._extra_counts[sid]["bot_speech"] if ts >= now - self.bot_speech_window)
+        if n >= self.bot_speech_threshold:
+            self._extra_counts[sid]["bot_speech"].clear()
+            self.merger.queue(sid, self._build_extra_notice("bot_speech", "bot", n, self.bot_speech_window, self.bot_speech_threshold))
 
     # ---- 评分补正（宿主概率触发处调用） ----
 

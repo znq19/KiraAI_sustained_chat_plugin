@@ -1,4 +1,4 @@
-# KiraAI_sustained_chat_plugin/可持续聊天 v2.8.9
+# KiraAI_sustained_chat_plugin/可持续聊天 v2.9.0
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_sustained_chat_plugin)
 
@@ -210,16 +210,17 @@ AI: 对了主人，我刚刚看到一个好笑的视频，想不想看？
 | 信号 | 检测方式 | 决策 tag |
 |------|----------|----------|
 | **戳一戳** | 时间窗内被戳次数达阈值 | `<poke_ignore>` |
-| **连续 at** | 时间窗内被 @ 次数达阈值 | `<at_ignore>` |
-| **连续关键词** | 时间窗内命中唤醒词次数达阈值 | `<kw_ignore>` |
-| **引用唤醒** | 时间窗内被引用回复次数达阈值 | `<reply_ignore>` |
+| **连续 at** | 时间窗内被 @ 次数达阈值 | `<ignore>…\|type:at</ignore>` |
+| **连续关键词** | 时间窗内命中唤醒词次数达阈值 | `<ignore>…\|type:keyword</ignore>` |
+| **引用唤醒** | 时间窗内被引用回复次数达阈值 | `<ignore>…\|type:reply</ignore>` |
 
-**XML tag 语法**（值 `user|duration:N` / `all|duration:N` / `none`）：
+**XML tag 语法**（值 `user:QQ|type:信号|duration:N` / `all|type:信号|duration:N` / `none`）：
 
 ```xml
-<poke_ignore>user|duration:180</poke_ignore>   <!-- 屏蔽某用户戳一戳 180 秒 -->
-<at_ignore>all|duration:300</at_ignore>        <!-- 屏蔽所有人 at 300 秒 -->
-<kw_ignore>none</kw_ignore>                    <!-- 不屏蔽 -->
+<poke_ignore>user:10001|duration:180</poke_ignore>          <!-- 只屏蔽某用户戳一戳 180 秒 -->
+<ignore>user:10001|type:at|duration:300</ignore>              <!-- 拉黑某用户（含 at）300 秒 -->
+<ignore>all|type:keyword|duration:300</ignore>                <!-- 拉黑所有人 300 秒 -->
+<ignore>none</ignore>                                         <!-- 不屏蔽 -->
 ```
 
 - ✅ 默认屏蔽 180 秒（`default_duration`），bot 可自设时长（`allow_bot_duration`），钳制到最大 300 秒（`max_duration`）
@@ -378,6 +379,24 @@ croniter>=1.3.0
 
 <details>
 <summary>更新日志</summary>
+
+### v2.9.0
+
+- **适配 KiraAI v3.5.1+（PR #540 同会话轮次串行）：队列合并改走消息缓冲层轮次闸门**
+  - 背景：3.5.1 起 `DefaultIMWorkflow.handle_batch_event` 用 per-session 锁包住整个批次管线（Prepare→Finalize），后续批次要等上一轮结束才进入 `ON_IM_BATCH_MESSAGE`，旧版“并发批次 stop 进 pending”的队列合并永远不会触发（实测 3 个积压批次从 2 次 LLM 请求退化为 4 次）。
+  - 修法：新增 `TurnGate`（自动探测 3.5.1+ 框架；旧框架保持原 queue_merge 路径不变）。轮次未结束时不再 flush 新批次，消息留在 `SessionBuffer`；轮次结束（`ON_FINAL_RESULT` / stop / stall 兜底）后一次性 flush 合并，支持按 `max_merge_messages` / `max_merge_est_tokens` / `media_preprocess_max_batches` 拆批、余量下一轮续推。与 Midflight 工具边界注入协同：消息留在缓冲，Midflight 可直接 drain，不产生额外 LLM 请求。
+  - 同时修复：`BufferedMsgShim` 缺 `supported_elements` 导致 3.5.2 flush 抛 AttributeError/消息丢失；批次在钩子链后段被别的插件 stop 时闸门自动感知释放，避免 180s 死等；历史队列合并 tick 异常退出/上限读取/extra 覆盖等健壮性问题。
+- **媒体 3.5.2 兼容与健壮性**
+  - 3.5.2 的 Sticker 渲染已带 `, file_path:`，修复表情包空占位锚点不匹配（此前 VLM 付费识别但描述永远进不了 prompt）；Image 多图回填不再串图；同消息「图 + 语音」不再因 Image 回填短路漏掉语音；stage3 锚点同步支持 Sticker 路径。
+  - 媒体识别阶段等待预取任务加超时上限并在超限时取消由 stage2 接力（避免最坏阻塞数分钟）；预取信号量获取限时 + 下载独立并发上限；`_native_mode()` 传入会话 sid，消除会话级 capability 覆盖分叉；`_record_md5`/`_persist_media` path 型读盘移出事件循环；媒体能力缓存预热 + 缓存命中刷新 count/last_seen；媒体缓存清理覆盖识别器侧索引。
+  - 修复 `media_timeout=0` 无下限、`_round_media` 按本批精确清理（不误抹并发新消息）、`_stage1_pending` 不再 256 静默漏登记、`_media_path` 下载限时；**file_path 读取安全**：空占位按路径兜底只允许 data 目录内、常规文件、<=16MB（防任意本地文件读取/特殊设备 DoS）；会话删除清理识别器侧索引。
+- **其它修复与优化**
+  - Z 版补齐 `@on.message_sent`（`detect_bot_speech` 系列配置此前是死配置）；失败发送不再计入 bot_speech（两版）。
+  - S 版私聊主动/定时任务改用跨代 Session 构造（3.5.2 `peer_id` / 旧版 `session_id`），消除弃用告警并兼容旧框架；ON_LOADED 互斥复查（default-chat / Z / anti-harass / NoriEngine Chat / 多样决策自动停用，加载顺序无关）。
+  - 自适应合并窗口：剪枝节流 + LRU 淘汰（避免满 2048 后每条消息 O(n log n) 排序）；骚扰屏蔽查询 O(1)；通知合并关闭改为异步等待；`forward_raw` 内联 JSON 大小上限；`max_tool_loop` 动态读取。
+- 互操作修正：`ignore` / `wake_extend` / `poke_ignore` 标签改注册为 root（仍兼容 `<msg>` 内使用），模型按 README/提示词输出根级控制标签时也能正常执行；`on_llm_response` 排在 `xml_tag_fixer` 之后，空消息/停止词判定基于修复后的 XML；与 Midflight 1.5.0 的工具边界注入、停止词、幽灵清扫全路径实机联调通过。
+- 回归：新增 `tests/test_core_352_compat.py`（Shim/闸门/媒体锚点/缓存/路径安全，26 项）与 `tests/test_turn_gate.py`（缓冲层合并/拆批/旧行为/外部 stop/会话删除清理，5 项）；真实 KiraAI 3.5.2 验证：消息爆发合并 1 次 LLM、慢 LLM 积压 3 条合并为 1 次第二批（共 2 次）、Midflight 工具边界注入零额外请求、S/Z + 63 个市场插件功能矩阵 62/63 完整退出，kira_daily_report 场景本身 LLM=1（沙箱缺 Playwright Node 仅停止阶段超时）。
+- 版本 2.8.9 → 2.9.0
 
 ### v2.8.9
 
@@ -991,7 +1010,7 @@ croniter>=1.3.0
 - 拉黑语义：屏蔽=该用户/会话所有消息不再进入（含戳一戳/at/关键词/引用/刷屏）；poke 单独屏蔽只挡戳一戳
 - 累计评分：用户消息 +1、bot 回复 -5，攒到阈值补触发一次后清零（必补）
 - tick 防抖：修复积压批次被单独发布不合并的问题
-- XML 合并：at_ignore/kw_ignore/reply_ignore 合并为 <ignore>（拉黑）
+- XML 合并：at/keyword/reply 通知改用 `<ignore>user:<id>|type:<kind>|duration:N</ignore>`（自 v2.9.0 起；旧 at_ignore/kw_ignore/reply_ignore 未注册标签已不再提示）
 **存在感节流（`section_presence`）**
 - 统计最近 N 条消息的 bot 发言占比，动态调节触发概率：回少提高、回多降低（k_prob 调节系数，钳制在 `presence_k_min`~`presence_k_max`）
 - 评分补正（`score_gate_deny` + `score_gate_boost`）：门槛过滤与补偿触发独立控制，三条通路各自独立（section_presence / section_group_sustain / section_dm_sustain）
