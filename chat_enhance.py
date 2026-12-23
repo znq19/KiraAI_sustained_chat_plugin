@@ -448,22 +448,40 @@ class HarassDetector:
         return self._build_notice(kind, user_id, n, conf)
 
     def _build_notice(self, kind: str, user_id: str, n: int, conf: dict) -> str:
-        tag = {"poke": "poke_ignore", "at": "at_ignore",
-               "keyword": "kw_ignore", "reply": "reply_ignore"}[kind]
         dur = conf["default_duration"]
         max_dur = conf["max_duration"] if conf["allow_bot_duration"] else dur
         dur_txt = f" (max {max_dur}s)" if conf["allow_bot_duration"] and max_dur > dur else ""
+        if kind == "poke":
+            # 只有 poke_ignore 独立标签（只挡戳一戳）
+            return (
+                f"[System: User {user_id} {kind} you {n} times in {int(conf['window'])}s. "
+                f"Reply with <poke_ignore>user:{user_id}|duration:{dur}</poke_ignore> to ignore this user's poke, "
+                f"<poke_ignore>all|duration:{dur}</poke_ignore> to ignore everyone's poke, "
+                f"or <poke_ignore>none</poke_ignore> to do nothing. "
+                f"Ignore lasts {dur}s by default{dur_txt}.]"
+            )
+        # at/keyword/reply 都走 <ignore>（type 指定信号；只注册了 ignore 标签）
         return (
             f"[System: User {user_id} {kind} you {n} times in {int(conf['window'])}s. "
-            f"Reply with <{tag}>user|duration:{dur}</{tag}> to ignore this user, "
-            f"<{tag}>all|duration:{dur}</{tag}> to ignore everyone, "
-            f"or <{tag}>none</{tag}> to do nothing. "
+            f"Reply with <ignore>user:{user_id}|type:{kind}|duration:{dur}</ignore> to ignore this user, "
+            f"<ignore>all|type:{kind}|duration:{dur}</ignore> to ignore everyone, "
+            f"or <ignore>none</ignore> to do nothing. "
             f"Ignore lasts {dur}s by default{dur_txt}.]"
         )
 
     # ---- 屏蔽 ----
 
+    def is_whitelisted(self, sid: str, user_id: Optional[str] = None) -> bool:
+        """白名单豁免：用户或会话在白名单中则不做任何检测/屏蔽。"""
+        if sid in self._whitelist_sessions or (sid == "*" and "*" in self._whitelist_sessions):
+            return True
+        if user_id is not None and user_id in self._whitelist_users:
+            return True
+        return False
+
     def is_ignored(self, sid: str, user_id: str, kind: str, now: float) -> bool:
+        if user_id is not None and self.is_whitelisted(sid, user_id):
+            return False
         # 全局屏蔽（所有会话所有用户）
         if self._ignored.get(("*", "*", kind), 0.0) > now:
             return True
@@ -596,6 +614,22 @@ class HarassDetector:
         return ""
 
     def _last_trigger_user(self, sid: str, kind: str) -> Optional[str]:
+        if kind == "all":
+            # 未指定 type 的通用 user：取该会话最近一次触发者（按 deque 最新时间戳）
+            best_uid, best_ts = None, -1.0
+            for _k, _dq in (self._counts.get(sid) or {}).items():
+                try:
+                    for _ts, _u in _dq:
+                        if _ts > best_ts:
+                            best_ts, best_uid = _ts, _u
+                except Exception:
+                    continue
+            if best_uid:
+                return best_uid
+            for (_s, _k), _u in reversed(list(self._last_trigger_user_map.items())):
+                if _s == sid:
+                    return _u
+            return None
         # 优先用达阈值时记录的最近触发者（窗口已清空，deque 里可能没有）
         uid = self._last_trigger_user_map.get((sid, kind))
         if uid:
@@ -1132,26 +1166,26 @@ class ChatEnhanceEngine:
         # 群聊走 detect_user_msgs/session_msgs + user/session_msgs_* 参数；
         # 私聊走 dm_detect_* + dm_* 参数，默认关。bot_speech 仅群聊。）
         if is_dm:
-            if self.dm_detect_user_msgs and not self.harass.is_ignored(sid, self._sender_id(event), "user_msgs", now):
+            if self.dm_detect_user_msgs and not self.harass.is_whitelisted(sid, self._sender_id(event)) and not self.harass.is_ignored(sid, self._sender_id(event), "user_msgs", now):
                 self._extra_counts[sid]["user_msgs"].append((now, self._sender_id(event)))
                 n = sum(1 for ts, u in self._extra_counts[sid]["user_msgs"] if ts >= now - self.dm_user_msgs_window and u == self._sender_id(event))
                 if n >= self.dm_user_msgs_threshold:
                     self._extra_counts[sid]["user_msgs"].clear()
                     self.merger.queue(sid, self._build_extra_notice("user_msgs", self._sender_id(event), n, self.dm_user_msgs_window, self.dm_user_msgs_threshold))
-            if self.dm_detect_session_msgs and not self.harass.is_ignored(sid, self._sender_id(event), "session_msgs", now):
+            if self.dm_detect_session_msgs and not self.harass.is_whitelisted(sid, self._sender_id(event)) and not self.harass.is_ignored(sid, self._sender_id(event), "session_msgs", now):
                 self._extra_counts[sid]["session_msgs"].append((now, self._sender_id(event)))
                 n = sum(1 for ts, _ in self._extra_counts[sid]["session_msgs"] if ts >= now - self.dm_session_msgs_window)
                 if n >= self.dm_session_msgs_threshold:
                     self._extra_counts[sid]["session_msgs"].clear()
                     self.merger.queue(sid, self._build_extra_notice("session_msgs", self._sender_id(event), n, self.dm_session_msgs_window, self.dm_session_msgs_threshold))
         else:
-            if self.detect_user_msgs and not self.harass.is_ignored(sid, self._sender_id(event), "user_msgs", now):
+            if self.detect_user_msgs and not self.harass.is_whitelisted(sid, self._sender_id(event)) and not self.harass.is_ignored(sid, self._sender_id(event), "user_msgs", now):
                 self._extra_counts[sid]["user_msgs"].append((now, self._sender_id(event)))
                 n = sum(1 for ts, u in self._extra_counts[sid]["user_msgs"] if ts >= now - self.user_msgs_window and u == self._sender_id(event))
                 if n >= self.user_msgs_threshold:
                     self._extra_counts[sid]["user_msgs"].clear()
                     self.merger.queue(sid, self._build_extra_notice("user_msgs", self._sender_id(event), n, self.user_msgs_window, self.user_msgs_threshold))
-            if self.detect_session_msgs and not self.harass.is_ignored(sid, self._sender_id(event), "session_msgs", now):
+            if self.detect_session_msgs and not self.harass.is_whitelisted(sid, self._sender_id(event)) and not self.harass.is_ignored(sid, self._sender_id(event), "session_msgs", now):
                 self._extra_counts[sid]["session_msgs"].append((now, self._sender_id(event)))
                 n = sum(1 for ts, _ in self._extra_counts[sid]["session_msgs"] if ts >= now - self.session_msgs_window)
                 if n >= self.session_msgs_threshold:
@@ -1395,12 +1429,13 @@ class ChatEnhanceEngine:
         if not self.detect_bot_speech or is_dm:
             return
         now = time.time()
-        if not self.harass.is_ignored(sid, "bot", "bot_speech", now):
-            self._extra_counts[sid]["bot_speech"].append((now, "bot"))
-            n = sum(1 for ts, _ in self._extra_counts[sid]["bot_speech"] if ts >= now - self.bot_speech_window)
-            if n >= self.bot_speech_threshold:
-                self._extra_counts[sid]["bot_speech"].clear()
-                self.merger.queue(sid, self._build_extra_notice("bot_speech", "bot", n, self.bot_speech_window, self.bot_speech_threshold))
+        if self.harass.is_whitelisted(sid) or self.harass.is_ignored(sid, "bot", "bot_speech", now):
+            return
+        self._extra_counts[sid]["bot_speech"].append((now, "bot"))
+        n = sum(1 for ts, _ in self._extra_counts[sid]["bot_speech"] if ts >= now - self.bot_speech_window)
+        if n >= self.bot_speech_threshold:
+            self._extra_counts[sid]["bot_speech"].clear()
+            self.merger.queue(sid, self._build_extra_notice("bot_speech", "bot", n, self.bot_speech_window, self.bot_speech_threshold))
 
     # ---- 评分补正（宿主概率触发处调用） ----
 

@@ -210,16 +210,17 @@ AI: 对了主人，我刚刚看到一个好笑的视频，想不想看？
 | 信号 | 检测方式 | 决策 tag |
 |------|----------|----------|
 | **戳一戳** | 时间窗内被戳次数达阈值 | `<poke_ignore>` |
-| **连续 at** | 时间窗内被 @ 次数达阈值 | `<at_ignore>` |
-| **连续关键词** | 时间窗内命中唤醒词次数达阈值 | `<kw_ignore>` |
-| **引用唤醒** | 时间窗内被引用回复次数达阈值 | `<reply_ignore>` |
+| **连续 at** | 时间窗内被 @ 次数达阈值 | `<ignore>…\|type:at</ignore>` |
+| **连续关键词** | 时间窗内命中唤醒词次数达阈值 | `<ignore>…\|type:keyword</ignore>` |
+| **引用唤醒** | 时间窗内被引用回复次数达阈值 | `<ignore>…\|type:reply</ignore>` |
 
-**XML tag 语法**（值 `user|duration:N` / `all|duration:N` / `none`）：
+**XML tag 语法**（值 `user:QQ|type:信号|duration:N` / `all|type:信号|duration:N` / `none`）：
 
 ```xml
-<poke_ignore>user|duration:180</poke_ignore>   <!-- 屏蔽某用户戳一戳 180 秒 -->
-<at_ignore>all|duration:300</at_ignore>        <!-- 屏蔽所有人 at 300 秒 -->
-<kw_ignore>none</kw_ignore>                    <!-- 不屏蔽 -->
+<poke_ignore>user:10001|duration:180</poke_ignore>          <!-- 只屏蔽某用户戳一戳 180 秒 -->
+<ignore>user:10001|type:at|duration:300</ignore>              <!-- 拉黑某用户（含 at）300 秒 -->
+<ignore>all|type:keyword|duration:300</ignore>                <!-- 拉黑所有人 300 秒 -->
+<ignore>none</ignore>                                         <!-- 不屏蔽 -->
 ```
 
 - ✅ 默认屏蔽 180 秒（`default_duration`），bot 可自设时长（`allow_bot_duration`），钳制到最大 300 秒（`max_duration`）
@@ -1009,7 +1010,7 @@ croniter>=1.3.0
 - 拉黑语义：屏蔽=该用户/会话所有消息不再进入（含戳一戳/at/关键词/引用/刷屏）；poke 单独屏蔽只挡戳一戳
 - 累计评分：用户消息 +1、bot 回复 -5，攒到阈值补触发一次后清零（必补）
 - tick 防抖：修复积压批次被单独发布不合并的问题
-- XML 合并：at_ignore/kw_ignore/reply_ignore 合并为 <ignore>（拉黑）
+- XML 合并：at/keyword/reply 通知改用 `<ignore>user:<id>|type:<kind>|duration:N</ignore>`（自 v2.9.0 起；旧 at_ignore/kw_ignore/reply_ignore 未注册标签已不再提示）
 **存在感节流（`section_presence`）**
 - 统计最近 N 条消息的 bot 发言占比，动态调节触发概率：回少提高、回多降低（k_prob 调节系数，钳制在 `presence_k_min`~`presence_k_max`）
 - 评分补正（`score_gate_deny` + `score_gate_boost`）：门槛过滤与补偿触发独立控制，三条通路各自独立（section_presence / section_group_sustain / section_dm_sustain）
