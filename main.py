@@ -3703,14 +3703,20 @@ class DebouncePlugin(BasePlugin):
                 event.clear()
                 flush_reason = "fixed"
                 forced = False
+                gate_wait_logged = False
                 while True:
                     # 3.5.1+ 轮次闸门：本轮未结束前不 flush 新批次，消息留在缓冲；
                     # 轮次结束由 _on_turn_finished 置 force 并唤醒本任务。
                     # ⚠ 必须先判闸门再取 force：闸门未开时保留 force 等待（否则
                     # _flush_buffer 被拦时重设 force + 唤醒事件会造成紧密自旋）。
                     if self._turn_gate_blocks(sid):
-                        if self._merge_debug:
-                            logger.info(f"[Debounce] 轮次进行中，等待闸门 session={sid}")
+                        # 只在进入等待时打一条（旧实现在 ≤1s 轮询里每条都打，开着
+                        # 调试日志会刷屏）；轮次结束/闸门释放时只再打一条「合并结束」。
+                        if self._merge_debug and not gate_wait_logged:
+                            logger.info(
+                                f"[Debounce] 轮次进行中，消息暂留缓冲等待轮次结束 session={sid}"
+                            )
+                            gate_wait_logged = True
                         rem = self.merge_scheduler.gate_remaining(sid)
                         _wait = rem if rem > 0 else 1.0   # stall=0(关闭兜底) 时按 1s 复查
                         try:
@@ -3721,6 +3727,7 @@ class DebouncePlugin(BasePlugin):
                             pass
                         event.clear()
                         continue
+                    gate_wait_logged = False
                     if self.merge_scheduler.gate_take_force(sid):
                         forced = True
                         flush_reason = "turn_end"

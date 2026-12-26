@@ -1,4 +1,4 @@
-# KiraAI_sustained_chat_plugin/可持续聊天 v2.9.0
+# KiraAI_sustained_chat_plugin/可持续聊天 v2.9.1
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_sustained_chat_plugin)
 
@@ -379,6 +379,14 @@ croniter>=1.3.0
 
 <details>
 <summary>更新日志</summary>
+
+### v2.9.1
+
+- **修复：开启「顺延调试日志」后，轮次闸门等待日志每秒刷屏**
+  - 现象：KiraAI 3.5.1+ 一轮 LLM 较慢时，日志连续出现 `[Debounce] 轮次进行中，等待闸门 session=...`（每秒一条，持续数十秒），只是调试日志刷屏，不影响消息合并本身。
+  - 根因：轮次闸门等待循环为了尽快感知批次被其它插件 stop，每 ≤1s 醒来复查一次；旧实现把这条调试日志写在轮询里，每醒一次打一条，新消息唤醒也会再打。
+  - 修法：仅在进入等待时打一条（`轮次进行中，消息暂留缓冲等待轮次结束`），轮次结束/闸门释放后只再打一条「合并结束」；不再随 1s 轮询或新消息重复刷屏。轮次闸门逻辑、1s 外部 stop 感知、合并/拆批/超时兜底行为均不变。
+- 版本 2.9.0 → 2.9.1
 
 ### v2.9.0
 
