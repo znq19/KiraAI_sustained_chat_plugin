@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 import weakref
 from collections import OrderedDict
@@ -78,6 +79,10 @@ RAW_FORWARD_MAX_DEPTH = 64
 RAW_FORWARD_MAX_NODES = 2000
 RAW_FORWARD_MAX_FETCHES = 32
 RAW_FORWARD_RETRY_SECONDS = 60
+
+# Windows 上 os.replace 可能因目标文件被杀软/并发读短暂占用而 WinError 5/32；
+# 用进程内锁串行化所有 JSON 原子写，并对可重试的 PermissionError 做指数退避。
+_ATOMIC_JSON_LOCK = threading.Lock()
 RAW_MEDIA_OCCURRENCE_BASE = 1_000_000
 RAW_TRUNCATED_TEXT = {
     "depth": "已达最大查看深度",
@@ -1380,7 +1385,20 @@ class MediaAccessManager:
         except RuntimeError:
             return None
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+
+        def _done(t):
+            self._bg_tasks.discard(t)
+            if t.cancelled():
+                return
+            try:
+                exc = t.exception()
+            except Exception:
+                return
+            if exc is not None:
+                logger.warning(
+                    f"[MediaAccess] 后台任务异常（已捕获）: {type(exc).__name__}: {exc}")
+
+        task.add_done_callback(_done)
         return task
 
     def _schedule_persistence(self, message) -> None:
@@ -1403,11 +1421,12 @@ class MediaAccessManager:
             self._schedule_task(self._persist_message([media_id], []))
 
     async def _persist_message(self, entry_ids, forward_ids) -> None:
-        self._persisting_ids.update(entry_ids)
+        keys = list(entry_ids) + list(forward_ids)
+        self._persisting_ids.update(keys)
         try:
             await self._persist_message_inner(entry_ids, forward_ids)
         finally:
-            self._persisting_ids.difference_update(entry_ids)
+            self._persisting_ids.difference_update(keys)
 
     async def _persist_message_inner(self, entry_ids, forward_ids) -> None:
         entries = [self._entries[mid] for mid in entry_ids if mid in self._entries]
@@ -1589,9 +1608,30 @@ class MediaAccessManager:
 
     @staticmethod
     def _atomic_json(path: Path, payload: dict) -> None:
-        tmp = path.with_suffix(f".{os.getpid()}.{id(payload)}.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
+        tmp = path.with_name(
+            f"{path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp")
+        data = json.dumps(payload, ensure_ascii=False)
+        with _ATOMIC_JSON_LOCK:
+            try:
+                tmp.write_text(data, encoding="utf-8")
+                for attempt in range(6):
+                    try:
+                        os.replace(tmp, path)
+                        return
+                    except PermissionError:
+                        if attempt >= 5:
+                            raise
+                        time.sleep(0.05 * (2 ** attempt))
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt >= 5:
+                            raise
+                        time.sleep(0.05 * (2 ** attempt))
+            finally:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
 
     @staticmethod
     def _read_json_sync(path: Path):
@@ -1933,8 +1973,11 @@ class MediaAccessManager:
                 continue
             label = "Image" if kind == "Image" else "Sticker"
             placeholder = f"[{label} #{media_id}: 可读取{self._path_suffix(self._known_path(entry))}]"
-            patterns = [rf"\[{label} attached\]", rf"\[{label}\s*, file_path: [^\]]+\]",
-                        rf"\[{label}\s+#[^\]\s:]+:\s*可读取(?:, file_path: [^\]]+)?\]",
+            # 3.5.5 native 渲染为 [Image attached, file_path: ...]；旧版为 [Image attached]。
+            # 不再匹配已渲染的 "[Image #id: 可读取]"：否则同消息多张惰性图会
+            # 被后续 entry 重复替换成同一 ID（旧实现会把第一张覆盖成第二张）。
+            patterns = [rf"\[{label} attached(?:\s*,\s*file_path:\s*[^\]]+)?\]",
+                        rf"\[{label}\s*,\s*file_path:\s*[^\]]+\]",
                         rf"\[{label}\s*\]"]
             for pattern in patterns:
                 new_text, count = re.subn(pattern, lambda _: placeholder, text, count=1)

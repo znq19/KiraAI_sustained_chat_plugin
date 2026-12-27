@@ -295,6 +295,22 @@ class TurnGate:
             return False
         return True
 
+    def active_event_id(self, sid: str) -> Optional[str]:
+        """当前活动轮次的 event_id；无活动返回 None；临时 flush 占位返回 ""。"""
+        if not self.enabled or not sid:
+            return None
+        st = self._active.get(sid)
+        if st is None:
+            return None
+        ev = st.get("event")
+        if ev is not None and getattr(ev, "is_stopped", False):
+            self._active.pop(sid, None)
+            return None
+        if self._expired(sid, self._now()):
+            self._active.pop(sid, None)
+            return None
+        return st.get("event_id") or ""
+
     def remaining(self, sid: str) -> float:
         if not self.enabled or not sid:
             return 0.0
@@ -546,6 +562,11 @@ class BatchMergeScheduler:
         if not self.gate_enabled:
             return False
         return self.turn_gate.is_active(sid)
+
+    def gate_active_event_id(self, sid: str):
+        if not self.gate_enabled:
+            return None
+        return self.turn_gate.active_event_id(sid)
 
     def gate_remaining(self, sid: str) -> float:
         if not self.gate_enabled:

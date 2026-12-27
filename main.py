@@ -54,6 +54,14 @@ except ImportError:
 _SELF_PLUGIN_ID = "sustained-chat"
 
 
+def _on_batch_received(priority=Priority.HIGH):
+    """3.5.5+ 的 @on.im_batch_received；旧框架没有该钩子时退化为无注册。"""
+    deco = getattr(on, "im_batch_received", None)
+    if deco is None:
+        return lambda func: func
+    return deco(priority=priority)
+
+
 def _make_session_compat(adapter_name: str, session_type: str, peer_id: str):
     """跨代 Session 构造：3.5.2+ 字段 peer_id，<=3.5.1 字段 session_id。
 
@@ -4261,8 +4269,57 @@ class DebouncePlugin(BasePlugin):
 
     # ================= 队列合并 / 积压处理（转发给 BatchMergeScheduler） =================
 
-    @on.im_batch_message(priority=Priority.HIGH)
-    async def on_queue_merge_batch(self, event: KiraMessageBatchEvent, *_):
+    @_on_batch_received(priority=Priority.HIGH)
+    async def on_batch_received(self, event: KiraMessageBatchEvent, *_):
+        """3.5.5+：批次进入会话锁之前先过闸门（积压合并前移到锁外）。"""
+        try:
+            if not self.merge_scheduler.gate_enabled:
+                return
+            if not isinstance(event, KiraMessageBatchEvent):
+                return
+            if getattr(event, "is_stopped", False):
+                return
+            extra = getattr(event, "extra", None) or {}
+            if (extra.get("_qm_self") or extra.get("merger_handoff")
+                    or extra.get("_subagent_stub")
+                    or getattr(event, "is_subagent_stub", False)):
+                return
+            sid = str(getattr(getattr(event, "session", None), "sid", "") or "")
+            if not sid:
+                return
+            if self._handle_early_batch_filters(event):
+                return
+            active = self.merge_scheduler.gate_active_event_id(sid)
+            if active is None:
+                # 空闲：先预约闸门，避免同会话几乎同时到达的下一批绕过合并
+                self.merge_scheduler.gate_note_batch_entered(sid, event.event_id, event)
+                return
+            if active == "":
+                # 自己 flush 发布的临时占位批次：提升为正式活动批次并放行
+                self.merge_scheduler.gate_note_batch_entered(sid, event.event_id, event)
+                return
+            if active == event.event_id:
+                return
+            msgs = list(getattr(event, "messages", None) or [])
+            if not msgs:
+                event.stop()
+                return
+            n = restore_messages_to_buffer(self.ctx, sid, msgs, event)
+            event.stop()
+            if not self.batch_started.get(sid):
+                self.batch_started[sid] = True
+                self.batch_count[sid] = len(msgs)
+                self._merge_last_at.setdefault(sid, time.monotonic())
+            self._ensure_debounce_waiter(sid)
+            logger.info(
+                f"[QueueMerge] 闸门活跃，锁外拦截批次 {getattr(event, 'event_id', '')}"
+                f"（{n} 条还原缓冲等待合并）")
+        except Exception:
+            logger.exception("[QueueMerge] on_batch_received 处理异常")
+
+    def _handle_early_batch_filters(self, event: KiraMessageBatchEvent) -> bool:
+        """锁外/锁内共用的提前拦截：dm_watch / 停窗后持续命中批次。
+        返回 True 表示已 stop（消息已还原缓冲），调用方直接返回。"""
         # 私聊空停守望：停窗后的**下一批用户消息**只判一次。
         # 入口先 stop + 还原（不阻塞管线，JEV 在后台跑）：
         #   reply ⇒ 后台 flush；wait/弃权/失败 ⇒ 消息留在前文，下一批用户消息照常唤醒。
@@ -4283,7 +4340,7 @@ class DebouncePlugin(BasePlugin):
                     self._jev_spawn(
                         (sid, "dm_watch"),
                         self._dm_watch_judge(sid, epoch, msgs))
-                    return
+                    return True
                 logger.debug(f"[JEV] 私聊守望 {sid} 遇系统事件，保留守望不消耗")
         # 停窗后迟到的「纯持续命中」批次：**不回一轮，但消息必须留住**
         if event.is_group_message() and self.sustain_stopped.get(event.sid):
@@ -4306,7 +4363,7 @@ class DebouncePlugin(BasePlugin):
                              f"的 {n} 条消息转入前文（不回一轮）")
                 event.stop()
                 self.merge_scheduler.gate_note_batch_stopped(event.sid, event.event_id)
-                return
+                return True
             if mentioned:
                 # 批次含真实唤醒（mentioned 非全持续命中）⇒ 新一轮对话意图。
                 # 覆盖竞态：唤醒消息在 stop 闩落下**之前**已进入 QueueMerge pending
@@ -4318,6 +4375,12 @@ class DebouncePlugin(BasePlugin):
                 # （覆盖"唤醒批次在 stop 之前已进 pending"的竞态，避免残留状态）
                 self._watch_disarm(event.sid)
                 logger.debug(f"[Sustain] 群 {event.sid} 停窗批次含真实唤醒，解闩放行（新一轮）")
+        return False
+
+    @on.im_batch_message(priority=Priority.HIGH)
+    async def on_queue_merge_batch(self, event: KiraMessageBatchEvent, *_):
+        if self._handle_early_batch_filters(event):
+            return
         await self.merge_scheduler.on_batch_message(event)
 
     @on.llm_response(priority=Priority.HIGH)
