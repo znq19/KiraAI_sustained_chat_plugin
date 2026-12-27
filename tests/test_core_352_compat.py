@@ -5,7 +5,11 @@ Run: python3 tests/test_core_352_compat.py [<plugin_dir> ...]
 """
 import asyncio
 import importlib.util
+import json
+import os
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -217,12 +221,68 @@ def test_media_fill_and_cache(plugin_dir):
           and calls[0][1].get("last_seen", 0) > 0)
 
 
+
+def test_native_lazy_placeholder(plugin_dir):
+    ma = load_module(plugin_dir, "media_access.py", f"ma_native_{plugin_dir.name}")
+    mgr = object.__new__(ma.MediaAccessManager)
+    mgr._message_entries = {}
+    mgr._entries = {}
+    mgr._known_path = lambda entry: ""
+    mgr._path_suffix = lambda path: ""
+    msg = SimpleNamespace(message_str="[Image attached, file_path: data/x.jpg]")
+    elem = SimpleNamespace(_media_tool_lazy=True)
+    mgr._message_entries[id(msg)] = ["i1234abcd"]
+    mgr._entries["i1234abcd"] = {
+        "kind": "Image", "elem": elem, "nested": False, "cache_path": "",
+    }
+    asyncio.run(mgr.render_lazy_message(msg))
+    check("3.5.5 native 懒加载占位替换为可读取 ID",
+          msg.message_str == "[Image #i1234abcd: 可读取]", msg.message_str)
+    # 同消息多张惰性图：每个占位按顺序各自替换，不能把第一张覆盖成第二张
+    msg2 = SimpleNamespace(message_str="[Image attached, file_path: a][Image attached, file_path: b]")
+    mgr._message_entries[id(msg2)] = ["i1234abcd", "i5678efgh"]
+    mgr._entries["i5678efgh"] = {
+        "kind": "Image", "elem": SimpleNamespace(_media_tool_lazy=True),
+        "nested": False, "cache_path": "",
+    }
+    asyncio.run(mgr.render_lazy_message(msg2))
+    check("同消息多张惰性图不互相覆盖",
+          msg2.message_str == "[Image #i1234abcd: 可读取][Image #i5678efgh: 可读取]",
+          msg2.message_str)
+
+def test_atomic_json_retry(plugin_dir):
+    ma = load_module(plugin_dir, "media_access.py", f"ma_atomic_{plugin_dir.name}")
+    tmpdir = tempfile.mkdtemp(prefix="atomic_test_")
+    path = Path(tmpdir) / "x.json"
+    orig = os.replace
+    calls = {"n": 0}
+
+    def flaky(src, dst):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise PermissionError(13, "拒绝访问")
+        return orig(src, dst)
+
+    os.replace = flaky
+    try:
+        ma.MediaAccessManager._atomic_json(path, {"ok": 1})
+        data = json.loads(path.read_text(encoding="utf-8"))
+        left = list(Path(tmpdir).glob("*.tmp"))
+    finally:
+        os.replace = orig
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    check("Windows os.replace PermissionError 重试成功且无 tmp 残留",
+          data == {"ok": 1} and not left, (calls, left))
+
 SCENARIOS = [
+
     ("Shim 3.5.2 supported_elements", test_shim_supported_elements),
     ("TurnGate 状态机", test_turn_gate_state),
     ("Scheduler gate 模式", test_scheduler_gate_mode),
     ("gate 拆批过滤器", test_gate_flush_filter),
     ("媒体回填/缓存兼容", test_media_fill_and_cache),
+    ("3.5.5 native 懒加载占位", test_native_lazy_placeholder),
+    ("Windows 原子写重试", test_atomic_json_retry),
 ]
 
 
