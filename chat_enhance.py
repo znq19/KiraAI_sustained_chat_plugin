@@ -4,7 +4,7 @@
 - 存在感节流：双窗口 bot 发言占比 → k_prob 调节系数 + 存在感评分（评分补正概率触发）
 - 骚扰感知化：戳/at/关键词/引用频率检测 → System 通知 → bot 用 XML tag 决策屏蔽
 - 休眠状态机：dormant_ranges 休眠时段 + 起夜概率 + 维持期（续窗/一次性/次数/主动续窗限制）
-- 通知合并：per-session 挂起队列，on_llm_request 时统一注入，短窗口兜底
+- 通知合并：per-session 挂起队列，on_llm_request 时统一注入；绑定触发消息，只在真实批次中搭车，绝不 publish_notice 唤醒
 
 宿主插件（s/z main.py）实例化本引擎，并在钩子里调用对应方法。
 """
@@ -33,6 +33,14 @@ try:
     from core.prompt_manager import Prompt as _Prompt
 except Exception:
     _Prompt = None
+
+
+def _notice_message_key(message) -> str:
+    """通知搭车键：优先 message_id；无 id 的消息用对象身份兜底。"""
+    mid = getattr(message, "message_id", None)
+    if mid is not None and str(mid).strip().lower() not in ("", "none", "null"):
+        return f"m:{mid}"
+    return f"o:{id(message)}"
 
 
 def _safe_int(v, default: int) -> int:
@@ -714,6 +722,8 @@ class DormantState:
         # sid -> 已互动次数 / 已续窗次数
         self._rounds: dict[str, int] = defaultdict(int)
         self._extensions: dict[str, int] = defaultdict(int)
+        # sid -> pending wake（等待该提及消息真正进入 LLM 批次才提交 awake 状态）
+        self._pending_wake: dict[str, dict] = {}
 
     @staticmethod
     def _parse_ranges(raw) -> list:
@@ -762,24 +772,55 @@ class DormantState:
                     return True
         return False
 
-    def try_wake(self, sid: str, now: float, user_id: str = None) -> bool:
-        """休眠期内被提及：起夜概率判定。命中则唤醒并返回 True。
+    def try_wake(self, sid: str, now: float, user_id: str = None,
+                 message_key: str = None) -> bool:
+        """休眠期内被提及：起夜概率判定。命中只登记 pending wake，等真实批次确认后再提交。
 
-        白名单用户/会话不受休眠限制：直接唤醒（填了不生效）。
+        白名单用户/会话不受休眠限制：直接命中。
         """
         if self.is_awake(sid, now):
             return True
+        if sid in self._pending_wake:
+            if message_key:
+                self._pending_wake[sid].setdefault("message_keys", set()).add(message_key)
+            return True
+        hit = False
         if user_id is not None and user_id in self._whitelist_users:
-            self._awake_until[sid] = now + self.keep_seconds
-            self._rounds[sid] = 0
-            self._extensions[sid] = 0
-            return True
-        if random.random() < self.wake_prob:
-            self._awake_until[sid] = now + self.keep_seconds
-            self._rounds[sid] = 0
-            self._extensions[sid] = 0
-            return True
-        return False
+            hit = True
+        elif random.random() < self.wake_prob:
+            hit = True
+        if not hit:
+            return False
+        self._pending_wake[sid] = {"message_keys": {message_key} if message_key else set(), "created_at": now}
+        return True
+
+    def has_pending_wake(self, sid: str) -> bool:
+        return sid in self._pending_wake
+
+    def pending_wake_keys(self, sid: str):
+        item = self._pending_wake.get(sid)
+        return set(item.get("message_keys") or ()) if item else set()
+
+    def pending_wake_key(self, sid: str):
+        keys = self.pending_wake_keys(sid)
+        return next(iter(keys)) if keys else None
+
+    def confirm_wake(self, sid: str, now: float, message_key: str = None) -> bool:
+        """真实 LLM 批次确认包含唤醒消息：正式提交 awake 维持期。"""
+        item = self._pending_wake.get(sid)
+        if item is None:
+            return False
+        keys = item.get("message_keys") or set()
+        if message_key and keys and message_key not in keys:
+            return False
+        self._pending_wake.pop(sid, None)
+        self._awake_until[sid] = now + self.keep_seconds
+        self._rounds[sid] = 0
+        self._extensions[sid] = 0
+        return True
+
+    def drop_pending_wake(self, sid: str) -> None:
+        self._pending_wake.pop(sid, None)
 
     def is_awake(self, sid: str, now: float) -> bool:
         return self._awake_until.get(sid, 0.0) > now
@@ -832,6 +873,12 @@ class DormantState:
                 self._awake_until.pop(sid, None)
                 self._rounds.pop(sid, None)
                 self._extensions.pop(sid, None)
+        for sid in list(self._pending_wake.keys()):
+            try:
+                if now - float(self._pending_wake[sid].get("created_at", 0)) > 1800:
+                    self._pending_wake.pop(sid, None)
+            except Exception:
+                self._pending_wake.pop(sid, None)
 
 
 # ---------------------------------------------------------------------------
@@ -839,30 +886,61 @@ class DormantState:
 # ---------------------------------------------------------------------------
 
 class NoticeMerger:
-    """per-session 挂起队列 + 触发点合并。
+    """per-session 挂起队列 + 真实 LLM 请求注入。
 
-    通知进挂起队列，on_llm_request 时统一注入（一次 LLM 调用处理所有通知）；
-    bot 休眠中长时间无请求时，短窗口（默认跟随 bot 配置 max_message_interval）
-    兜底统一 publish。
+    通知只随已存在的真实 LLM 请求注入（on_llm_request），绝不 publish_notice /
+    产生新的 IM 事件，因此不会成为额外唤醒。每条通知带触发消息 key，只在当前
+    批次仍包含触发消息时“搭车”；不在批次里就丢弃。无触发消息的会话状态通知
+    （bot_speech / notify_unblock）用短 TTL。
     """
+
+    MAX_PENDING = 32
+    MAX_AGE = 1800.0
+    SESSION_TTL = 300.0
 
     def __init__(self, plugin, merge_seconds=1.5):
         self._plugin = plugin
-        # 可传入 per-sid provider；每次兜底任务开始时读当前值，不缓存全局快照。
+        # 保留给现有配置/测试读取（窗口不再用于 publish 兜底）。
         self._merge_seconds = merge_seconds
         self._pending: dict[str, list] = defaultdict(list)
-        self._flush_tasks: dict[str, asyncio.Task] = {}
-        self._publish_tasks: set = set()
 
-    def queue(self, sid: str, text: str) -> None:
-        self._pending[sid].append(text)
-        if sid not in self._flush_tasks or self._flush_tasks[sid].done():
-            try:
-                self._flush_tasks[sid] = asyncio.create_task(self._flush_later(sid))
-            except RuntimeError:
-                # 事件循环外调用（测试/错误时序）：直接同步 flush，避免通知丢失
-                self._flush_tasks.pop(sid, None)
-                self.flush(sid)
+    def queue(self, sid: str, text: str, trigger_keys=None, kind: str = "", ttl: float = 0.0) -> None:
+        keys = tuple(str(k) for k in (trigger_keys or ()) if k)
+        if not ttl:
+            ttl = self.SESSION_TTL if not keys else self.MAX_AGE
+        item = {
+            "text": text,
+            "keys": keys,
+            "kind": kind,
+            "created": time.time(),
+            "ttl": float(ttl),
+        }
+        items = self._pending[sid]
+        items.append(item)
+        if len(items) > self.MAX_PENDING:
+            del items[:-self.MAX_PENDING]
+
+    def extend_trigger_keys(self, sid: str, kind: str, key: str) -> None:
+        """同一批里后续提及消息到达：把新触发 key 并入已有通知，避免重复 wake_notice。"""
+        if not key:
+            return
+        for item in self._pending.get(sid, []):
+            if item.get("kind") != kind:
+                continue
+            keys = list(item.get("keys", ()))
+            if key not in keys:
+                keys.append(key)
+                item["keys"] = tuple(keys)
+
+    def requeue(self, sid: str, items) -> None:
+        """注入失败时按原通知对象放回队列（保留触发 key）。"""
+        if not items:
+            return
+        cur = self._pending[sid]
+        for item in items:
+            cur.append(item)
+        if len(cur) > self.MAX_PENDING:
+            del cur[:-self.MAX_PENDING]
 
     def _window(self, sid: str) -> float:
         try:
@@ -871,101 +949,52 @@ class NoticeMerger:
         except Exception:
             return 1.5
 
-    async def _flush_later(self, sid: str) -> None:
-        try:
-            try:
-                await asyncio.sleep(self._window(sid))
-            except asyncio.CancelledError:
-                return
-            self.flush(sid)
-        finally:
-            # B3 修复：任务结束后清理自身引用，避免已完成 Task 对象滞留在
-            # _flush_tasks 中逐个会话累积。仅当槽位仍是「自己」时删除，
-            # 防止误删期间被 submit() 替换成的新任务。
-            if self._flush_tasks.get(sid) is asyncio.current_task():
-                self._flush_tasks.pop(sid, None)
-
-    def drain(self, sid: str) -> list:
-        """取走并清空挂起通知（on_llm_request 注入用）。"""
+    def drain(self, sid: str, batch_keys=None) -> list:
+        """取走并过滤挂起通知；只返回应随本次真实批次注入的通知对象。"""
         items = self._pending.pop(sid, [])
-        task = self._flush_tasks.pop(sid, None)
-        if task and not task.done():
-            task.cancel()
-        return items
-
-    def flush(self, sid: str) -> None:
-        """短窗口兜底：统一 publish 一次。"""
-        items = self._pending.pop(sid, [])
-        task = self._flush_tasks.pop(sid, None)
-        if task and not task.done():
-            task.cancel()
-        if not items:
-            return
-        text = "\n".join(items)
-        try:
-            t = asyncio.create_task(self._publish(sid, text))
-            self._publish_tasks.add(t)
-            t.add_done_callback(self._publish_tasks.discard)
-        except RuntimeError:
-            # 事件循环外调用：同步 publish（尽力而为，失败记录）
-            logger.warning(f"[Enhance] 通知合并 publish 在事件循环外调用，同步执行: {sid}")
+        now = time.time()
+        keys_set = set(batch_keys or ())
+        out = []
+        for item in items:
             try:
-                asyncio.get_event_loop().run_until_complete(self._publish(sid, text))
-            except Exception as e:
-                logger.warning(f"[Enhance] 通知合并 publish 失败: {e}")
-        except Exception as e:
-            logger.warning(f"[Enhance] 通知合并 publish 失败: {e}")
+                if now - float(item.get("created", 0)) > float(item.get("ttl", self.MAX_AGE)):
+                    continue
+                tk = item.get("keys") or ()
+                if tk:
+                    if not keys_set or not (set(tk) & keys_set):
+                        continue
+                out.append(item)
+            except Exception:
+                continue
+        return out
 
-    async def _publish(self, sid: str, text: str) -> None:
-        try:
-            if MessageChain is None or _Text is None:
-                logger.warning(f"[Enhance] 通知合并 publish 跳过（框架模块不可用）: {sid}")
-                return
-            chain = MessageChain([_Text(text)])
-            await self._plugin.ctx.publish_notice(
-                session=sid, chain=chain, is_mentioned=True
-            )
-        except Exception as e:
-            logger.warning(f"[Enhance] 通知合并 publish 异常: {e}")
+    def prune(self, now: float = None) -> None:
+        now = time.time() if now is None else now
+        for sid in list(self._pending.keys()):
+            items = self._pending.get(sid) or []
+            keep = []
+            for item in items:
+                try:
+                    if now - float(item.get("created", 0)) <= float(item.get("ttl", self.MAX_AGE)):
+                        keep.append(item)
+                except Exception:
+                    pass
+            if keep:
+                if len(keep) > self.MAX_PENDING:
+                    keep = keep[-self.MAX_PENDING:]
+                self._pending[sid] = keep
+            else:
+                self._pending.pop(sid, None)
 
     async def shutdown_async(self) -> None:
-        """异步关闭：取消排队任务并等待在飞 publish 完成（不丢已发出的通知）。"""
-        for task in list(self._flush_tasks.values()):
-            if not task.done():
-                task.cancel()
-        self._flush_tasks.clear()
-        if self._publish_tasks:
-            try:
-                await asyncio.gather(*self._publish_tasks, return_exceptions=True)
-            except Exception:
-                pass
-        self._publish_tasks.clear()
+        """异步关闭：清理未注入挂起通知（不发布、不唤醒）。"""
         dropped = sum(len(v) for v in self._pending.values())
         if dropped:
             logger.debug(f"[Enhance] shutdown 丢弃未注入挂起通知 {dropped} 条")
         self._pending.clear()
 
     def shutdown(self) -> None:
-        """同步兜底（非事件循环环境/旧调用方）；运行中事件循环请用 shutdown_async。"""
-        for task in list(self._flush_tasks.values()):
-            if not task.done():
-                task.cancel()
-        self._flush_tasks.clear()
-        # 不在已运行的事件循环里调用 run_until_complete（会抛 RuntimeError）
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if loop is None and self._publish_tasks:
-            try:
-                asyncio.get_event_loop().run_until_complete(
-                    asyncio.gather(*self._publish_tasks, return_exceptions=True)
-                )
-            except Exception:
-                pass
-        self._publish_tasks.clear()
         self._pending.clear()
-
 
 # ---------------------------------------------------------------------------
 # 引擎总装
@@ -1076,6 +1105,7 @@ class ChatEnhanceEngine:
                     self.dm_presence.prune(set())
                 self.dormant.prune(set())
                 self.harass.prune()
+                self.merger.prune()
                 # 额外信号计数回收：按 deque 最新时间戳 7 天淘汰
                 for sid2 in list(self._extra_counts.keys()):
                     for k2, dq in self._extra_counts[sid2].items():
@@ -1140,6 +1170,7 @@ class ChatEnhanceEngine:
             return
         sid = event.session.sid
         now = time.time()
+        current_key = _notice_message_key(event.message)
         is_dm = not getattr(event, "is_group_message", lambda: True)()
         self._get_presence(is_dm).note_incoming(sid, now, is_bot=False)
 
@@ -1169,45 +1200,58 @@ class ChatEnhanceEngine:
             user_id = self._sender_id(event)
             notice = self.harass.check(sid, kind, user_id, now)
             if notice:
-                self.merger.queue(sid, notice)
+                self.merger.queue(sid, notice, trigger_keys=(current_key,), kind="harass")
 
         # 额外信号（user_msgs/session_msgs 群聊与私聊都可检测，各自独立开关/参数：
         # 群聊走 detect_user_msgs/session_msgs + user/session_msgs_* 参数；
         # 私聊走 dm_detect_* + dm_* 参数，默认关。bot_speech 仅群聊。）
+        uid = self._sender_id(event)
         if is_dm:
-            if self.dm_detect_user_msgs and not self.harass.is_whitelisted(sid, self._sender_id(event)) and not self.harass.is_ignored(sid, self._sender_id(event), "user_msgs", now):
-                self._extra_counts[sid]["user_msgs"].append((now, self._sender_id(event)))
-                n = sum(1 for ts, u in self._extra_counts[sid]["user_msgs"] if ts >= now - self.dm_user_msgs_window and u == self._sender_id(event))
+            if self.dm_detect_user_msgs and not self.harass.is_whitelisted(sid, uid) and not self.harass.is_ignored(sid, uid, "user_msgs", now):
+                dq = self._extra_counts[sid]["user_msgs"]
+                dq.append((now, uid, current_key))
+                n = sum(1 for ts, u, _k in dq if ts >= now - self.dm_user_msgs_window and u == uid)
                 if n >= self.dm_user_msgs_threshold:
-                    self._extra_counts[sid]["user_msgs"].clear()
-                    self.merger.queue(sid, self._build_extra_notice("user_msgs", self._sender_id(event), n, self.dm_user_msgs_window, self.dm_user_msgs_threshold))
-            if self.dm_detect_session_msgs and not self.harass.is_whitelisted(sid, self._sender_id(event)) and not self.harass.is_ignored(sid, self._sender_id(event), "session_msgs", now):
-                self._extra_counts[sid]["session_msgs"].append((now, self._sender_id(event)))
-                n = sum(1 for ts, _ in self._extra_counts[sid]["session_msgs"] if ts >= now - self.dm_session_msgs_window)
+                    keys = tuple({k for ts, u, k in dq if ts >= now - self.dm_user_msgs_window and u == uid})
+                    dq.clear()
+                    self.merger.queue(sid, self._build_extra_notice("user_msgs", uid, n, self.dm_user_msgs_window, self.dm_user_msgs_threshold), trigger_keys=keys, kind="user_msgs")
+            if self.dm_detect_session_msgs and not self.harass.is_whitelisted(sid, uid) and not self.harass.is_ignored(sid, uid, "session_msgs", now):
+                dq = self._extra_counts[sid]["session_msgs"]
+                dq.append((now, uid, current_key))
+                n = sum(1 for ts, _u, _k in dq if ts >= now - self.dm_session_msgs_window)
                 if n >= self.dm_session_msgs_threshold:
-                    self._extra_counts[sid]["session_msgs"].clear()
-                    self.merger.queue(sid, self._build_extra_notice("session_msgs", self._sender_id(event), n, self.dm_session_msgs_window, self.dm_session_msgs_threshold))
+                    keys = tuple({k for ts, _u, k in dq if ts >= now - self.dm_session_msgs_window})
+                    dq.clear()
+                    self.merger.queue(sid, self._build_extra_notice("session_msgs", uid, n, self.dm_session_msgs_window, self.dm_session_msgs_threshold), trigger_keys=keys, kind="session_msgs")
         else:
-            if self.detect_user_msgs and not self.harass.is_whitelisted(sid, self._sender_id(event)) and not self.harass.is_ignored(sid, self._sender_id(event), "user_msgs", now):
-                self._extra_counts[sid]["user_msgs"].append((now, self._sender_id(event)))
-                n = sum(1 for ts, u in self._extra_counts[sid]["user_msgs"] if ts >= now - self.user_msgs_window and u == self._sender_id(event))
+            if self.detect_user_msgs and not self.harass.is_whitelisted(sid, uid) and not self.harass.is_ignored(sid, uid, "user_msgs", now):
+                dq = self._extra_counts[sid]["user_msgs"]
+                dq.append((now, uid, current_key))
+                n = sum(1 for ts, u, _k in dq if ts >= now - self.user_msgs_window and u == uid)
                 if n >= self.user_msgs_threshold:
-                    self._extra_counts[sid]["user_msgs"].clear()
-                    self.merger.queue(sid, self._build_extra_notice("user_msgs", self._sender_id(event), n, self.user_msgs_window, self.user_msgs_threshold))
-            if self.detect_session_msgs and not self.harass.is_whitelisted(sid, self._sender_id(event)) and not self.harass.is_ignored(sid, self._sender_id(event), "session_msgs", now):
-                self._extra_counts[sid]["session_msgs"].append((now, self._sender_id(event)))
-                n = sum(1 for ts, _ in self._extra_counts[sid]["session_msgs"] if ts >= now - self.session_msgs_window)
+                    keys = tuple({k for ts, u, k in dq if ts >= now - self.user_msgs_window and u == uid})
+                    dq.clear()
+                    self.merger.queue(sid, self._build_extra_notice("user_msgs", uid, n, self.user_msgs_window, self.user_msgs_threshold), trigger_keys=keys, kind="user_msgs")
+            if self.detect_session_msgs and not self.harass.is_whitelisted(sid, uid) and not self.harass.is_ignored(sid, uid, "session_msgs", now):
+                dq = self._extra_counts[sid]["session_msgs"]
+                dq.append((now, uid, current_key))
+                n = sum(1 for ts, _u, _k in dq if ts >= now - self.session_msgs_window)
                 if n >= self.session_msgs_threshold:
-                    self._extra_counts[sid]["session_msgs"].clear()
-                    self.merger.queue(sid, self._build_extra_notice("session_msgs", self._sender_id(event), n, self.session_msgs_window, self.session_msgs_threshold))
+                    keys = tuple({k for ts, _u, k in dq if ts >= now - self.session_msgs_window})
+                    dq.clear()
+                    self.merger.queue(sid, self._build_extra_notice("session_msgs", uid, n, self.session_msgs_window, self.session_msgs_threshold), trigger_keys=keys, kind="session_msgs")
 
         # 休眠判定：休眠期内被提及 → 起夜概率
         _just_woken = False
         if self.dormant.in_dormant(self._now_hhmm(), sid):
             mentioned = getattr(event.message, "is_mentioned", False) or event.is_mentioned
             if mentioned and not self.dormant.is_awake(sid, now):
-                if self.dormant.try_wake(sid, now, user_id=self._sender_id(event)):
-                    self.merger.queue(sid, self.dormant.wake_notice(sid))
+                _had_pending = self.dormant.has_pending_wake(sid)
+                if self.dormant.try_wake(sid, now, user_id=self._sender_id(event), message_key=current_key):
+                    if not _had_pending:
+                        self.merger.queue(sid, self.dormant.wake_notice(sid), trigger_keys=(current_key,), kind="wake")
+                    else:
+                        self.merger.extend_trigger_keys(sid, "wake", current_key)
                     _just_woken = True
                 else:
                     # 起夜未命中：休眠期内不触发（宿主据此决定是否抑制）
@@ -1364,15 +1408,24 @@ class ChatEnhanceEngine:
         if sid is None:
             return
         sid = str(sid)
-        items = self.merger.drain(sid)
+        batch_keys = {_notice_message_key(m) for m in (getattr(event, "messages", None) or [])}
+        items = self.merger.drain(sid, batch_keys)
+        # 休眠起夜：只有唤醒消息真的在当前批次里才提交 awake；否则丢弃 pending。
+        if self.dormant.has_pending_wake(sid):
+            pks = self.dormant.pending_wake_keys(sid)
+            matched = pks & batch_keys
+            if matched:
+                self.dormant.confirm_wake(sid, time.time(), next(iter(matched)))
+            else:
+                self.dormant.drop_pending_wake(sid)
         if not items:
             return
-        text = "\n".join(items)
+        text = "\n".join(n.get("text", "") for n in items if n.get("text"))
         if self._inject_notice(req, text):
             return
-        # 注入失败：通知放回队列，等待下次请求或短窗口兜底
+        # 注入失败：按原通知对象放回队列（保留触发 key），等下次请求
         logger.warning("[Enhance] 通知注入最新用户消息失败，放回队列")
-        self.merger.queue(sid, "\n".join(items))
+        self.merger.requeue(sid, items)
 
     def ensure_notice(self, req) -> None:
         """低位复核（宿主在低于第三方重建者的优先级调用，幂等）。
@@ -1440,11 +1493,11 @@ class ChatEnhanceEngine:
         now = time.time()
         if self.harass.is_whitelisted(sid) or self.harass.is_ignored(sid, "bot", "bot_speech", now):
             return
-        self._extra_counts[sid]["bot_speech"].append((now, "bot"))
-        n = sum(1 for ts, _ in self._extra_counts[sid]["bot_speech"] if ts >= now - self.bot_speech_window)
+        self._extra_counts[sid]["bot_speech"].append((now, "bot", ""))
+        n = sum(1 for ts, _u, _k in self._extra_counts[sid]["bot_speech"] if ts >= now - self.bot_speech_window)
         if n >= self.bot_speech_threshold:
             self._extra_counts[sid]["bot_speech"].clear()
-            self.merger.queue(sid, self._build_extra_notice("bot_speech", "bot", n, self.bot_speech_window, self.bot_speech_threshold))
+            self.merger.queue(sid, self._build_extra_notice("bot_speech", "bot", n, self.bot_speech_window, self.bot_speech_threshold), trigger_keys=(), kind="bot_speech", ttl=NoticeMerger.SESSION_TTL)
 
     # ---- 评分补正（宿主概率触发处调用） ----
 
