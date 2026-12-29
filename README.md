@@ -1,4 +1,4 @@
-# KiraAI_sustained_chat_plugin/可持续聊天 v2.9.3
+# KiraAI_sustained_chat_plugin/可持续聊天 v2.9.4
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_sustained_chat_plugin)
 
@@ -379,6 +379,10 @@ croniter>=1.3.0
 
 <details>
 <summary>更新日志</summary>
+
+### v2.9.4
+
+- **通知触发日志**：防骚扰 / 额外信号 / 休眠起夜等通知生成并挂起时打一条 INFO（`[Enhance] 通知已触发并挂起 session=... kind=... trigger=N（不唤醒，随下次真实批次注入）`），让用户知道触发了但不会唤醒 LLM；轮次合并/丢弃等详细日志仍在调试日志里。
 
 ### v2.9.3
 

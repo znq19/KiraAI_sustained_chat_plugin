@@ -915,6 +915,14 @@ class NoticeMerger:
             "created": time.time(),
             "ttl": float(ttl),
         }
+        try:
+            _preview = str(text).replace("\n", " ")[:160]
+            logger.info(
+                f"[Enhance] 通知已触发并挂起 session={sid} kind={kind or 'notice'} "
+                f"trigger={len(keys)}（不唤醒，随下次真实批次注入）: {_preview}"
+            )
+        except Exception:
+            pass
         items = self._pending[sid]
         items.append(item)
         if len(items) > self.MAX_PENDING:
